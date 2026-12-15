@@ -273,6 +273,12 @@ const struct clk_ops mtk_clk_gate_ops_no_setclr_inv = {
 };
 EXPORT_SYMBOL_GPL(mtk_clk_gate_ops_no_setclr_inv);
 
+const struct clk_ops mtk_clk_gate_ops_no_setclr_inv_no_status = {
+	.enable		= mtk_cg_enable_inv_no_setclr,
+	.disable	= mtk_cg_disable_inv_no_setclr,
+};
+EXPORT_SYMBOL_GPL(mtk_clk_gate_ops_no_setclr_inv_no_status);
+
 static struct clk_hw *mtk_clk_register_gate(struct device *dev,
 					    const struct mtk_gate *gate,
 					    struct regmap *regmap,

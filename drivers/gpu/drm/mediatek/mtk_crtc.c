@@ -6,6 +6,7 @@
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/mailbox_controller.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
@@ -98,6 +99,7 @@ struct mtk_crtc {
 
 struct mtk_crtc_state {
 	struct drm_crtc_state		base;
+	bool				seamless_vfp;
 
 	bool				pending_config;
 	unsigned int			pending_width;
@@ -235,6 +237,7 @@ static struct drm_crtc_state *mtk_crtc_duplicate_state(struct drm_crtc *crtc)
 	WARN_ON(state->base.crtc != crtc);
 	state->base.crtc = crtc;
 	state->pending_config = false;
+	state->seamless_vfp = false;
 
 	return &state->base;
 }
@@ -571,6 +574,60 @@ static void mtk_crtc_controllers_disconnect(struct mtk_crtc *mtk_crtc)
 static bool mtk_crtc_comp_is_dsi(struct mtk_ddp_comp *comp)
 {
 	return comp->id >= DDP_COMPONENT_DSI0 && comp->id <= DDP_COMPONENT_DSI3;
+}
+
+static bool seamless_vfp;
+module_param(seamless_vfp, bool, 0644);
+MODULE_PARM_DESC(seamless_vfp, "Test live VFP switching on the TB375FC panel");
+
+static bool mtk_crtc_vfp_modes_match(const struct drm_display_mode *old,
+				    const struct drm_display_mode *new)
+{
+	struct drm_display_mode compare;
+	int from = drm_mode_vrefresh(old);
+	int to = drm_mode_vrefresh(new);
+
+	if (!((from == 30 && to == 120) || (from == 120 && to == 30)))
+		return false;
+
+	drm_mode_copy(&compare, old);
+	compare.vsync_start = new->vsync_start;
+	compare.vsync_end = new->vsync_end;
+	compare.vtotal = new->vtotal;
+
+	return old->hdisplay == 2944 && old->vdisplay == 1840 &&
+	       old->vsync_end - old->vsync_start == new->vsync_end - new->vsync_start &&
+	       old->vtotal - old->vsync_end == new->vtotal - new->vsync_end &&
+	       drm_mode_equal(&compare, new);
+}
+
+int mtk_crtc_check_seamless_vfp(struct drm_device *dev,
+			      struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old, *new;
+	struct drm_crtc *crtc;
+	int i, ret;
+
+	ret = drm_atomic_helper_check(dev, state);
+	if (ret || !READ_ONCE(seamless_vfp) ||
+	    !of_machine_is_compatible("lenovo,tb375fc"))
+		return ret;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old, new, i) {
+		struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+
+		if (!mtk_crtc->second_pipe ||
+		    !mtk_crtc_comp_is_dsi(mtk_crtc->ddp_comp[mtk_crtc->second_pipe - 1]) ||
+		    !new->mode_changed || new->active_changed || new->connectors_changed ||
+		    !old->active || !new->active || old->encoder_mask != new->encoder_mask ||
+		    !mtk_crtc_vfp_modes_match(&old->adjusted_mode, &new->adjusted_mode))
+			continue;
+
+		to_mtk_crtc_state(new)->seamless_vfp = true;
+		new->mode_changed = false;
+	}
+
+	return 0;
 }
 
 /* Set up the DSC of each pipe, with the config coming from the DSI of that pipe */
@@ -1281,6 +1338,16 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
 
+	if (to_mtk_crtc_state(crtc->state)->seamless_vfp) {
+		const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+		struct device *dsi = mtk_crtc->ddp_comp[mtk_crtc->second_pipe - 1]->dev;
+
+		drm_crtc_wait_one_vblank(crtc);
+		mtk_dsi_update_dual_vfp(dsi, mode->vsync_start - mode->vdisplay);
+		drm_calc_timestamping_constants(crtc, mode);
+		crtc->mode = crtc->state->mode;
+	}
+
 	if (crtc->state->color_mgmt_changed)
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
@@ -1474,9 +1541,14 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		return ret;
 	}
 
-	if (path == priv->data->main_path && priv->data->num_controllers) {
+	if (path == priv->data->main_path) {
 		mtk_crtc->controllers = priv->data->main_controllers;
 		mtk_crtc->second_pipe = priv->data->second_pipe;
+	} else if (path == priv->data->ext_path) {
+		mtk_crtc->controllers = priv->data->ext_controllers;
+	}
+
+	if (mtk_crtc->controllers) {
 		mtk_crtc->controller_mutex[0] = mtk_crtc->mutex;
 
 		for (i = 0; i < priv->data->num_controllers; i++) {

@@ -1290,6 +1290,14 @@ static void mt7921_soc_tx_watch(struct mt792x_dev *dev)
 	dev_warn(dev->mt76.dev,
 		 "TX stalled: none back in %u ms, %u tokens, %d and %d queued\n",
 		 jiffies_to_msecs(now - since), tokens, be->queued, psd->queued);
+	dev_warn(dev->mt76.dev,
+		 "TB375FC TX diag: int_sta=%08x int_en=%08x irqmask=%08x rx3(head=%u tail=%u queued=%u)\n",
+		 mt76_rr(dev, MT_WFDMA0_HOST_INT_STA),
+		 mt76_rr(dev, dev->irq_map->host_irq_enable),
+		 READ_ONCE(dev->mt76.mmio.irqmask),
+		 dev->mt76.q_rx[MT_RXQ_MCU_WA].head,
+		 dev->mt76.q_rx[MT_RXQ_MCU_WA].tail,
+		 dev->mt76.q_rx[MT_RXQ_MCU_WA].queued);
 	mt792x_reset(&dev->mt76);
 }
 

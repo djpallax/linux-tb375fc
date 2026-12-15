@@ -15,6 +15,7 @@
 #include <linux/of_graph.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/types.h>
 
@@ -72,6 +73,7 @@ struct mtk_dpi {
 	struct device *dev;
 	struct device *mmsys_dev;
 	struct clk *engine_clk;
+	struct clk_bulk_data dp_clks[3];
 	struct clk *pixel_clk;
 	struct clk *tvd_clk;
 	int irq;
@@ -150,6 +152,7 @@ struct mtk_dpi_factor {
  *		     for DPI registers access.
  * @output_1pixel: Enable outputting one pixel per round; if the input is two pixel per
  *                 round, the DPI hardware will internally transform it to 1T1P.
+ * @mt6897_dp_intf: Enable the MT6897 output and relay clocks and configure its buffer.
  */
 struct mtk_dpi_conf {
 	const struct mtk_dpi_factor *dpi_factor;
@@ -172,7 +175,14 @@ struct mtk_dpi_conf {
 	bool edge_cfg_in_mmsys;
 	bool clocked_by_hdmi;
 	bool output_1pixel;
+	bool mt6897_dp_intf;
 };
+
+#define MT6897_DP_INTF_BUF_CON		0x210
+#define MT6897_DP_INTF_BUF_ENABLE	BIT(0)
+#define MT6897_DP_INTF_BUF_NO_BLOCK	BIT(4)
+#define MT6897_DP_INTF_BUF_TIMES		0x220
+#define MT6897_DP_INTF_NP_SEL		0x250
 
 static void mtk_dpi_mask(struct mtk_dpi *dpi, u32 offset, u32 val, u32 mask)
 {
@@ -509,6 +519,8 @@ static void mtk_dpi_power_off(struct mtk_dpi *dpi)
 		return;
 
 	mtk_dpi_disable(dpi);
+	if (dpi->conf->mt6897_dp_intf)
+		clk_bulk_disable_unprepare(ARRAY_SIZE(dpi->dp_clks), dpi->dp_clks);
 	clk_disable_unprepare(dpi->pixel_clk);
 	clk_disable_unprepare(dpi->tvd_clk);
 	clk_disable_unprepare(dpi->engine_clk);
@@ -539,8 +551,16 @@ static int mtk_dpi_power_on(struct mtk_dpi *dpi)
 		goto err_pixel;
 	}
 
+	if (dpi->conf->mt6897_dp_intf) {
+		ret = clk_bulk_prepare_enable(ARRAY_SIZE(dpi->dp_clks), dpi->dp_clks);
+		if (ret)
+			goto err_output;
+	}
+
 	return 0;
 
+err_output:
+	clk_disable_unprepare(dpi->pixel_clk);
 err_pixel:
 	clk_disable_unprepare(dpi->tvd_clk);
 err_engine:
@@ -688,6 +708,14 @@ static int mtk_dpi_set_display_mode(struct mtk_dpi *dpi,
 	if (dpi->conf->input_2p_en_bit) {
 		mtk_dpi_mask(dpi, DPI_CON, dpi->conf->input_2p_en_bit,
 			     dpi->conf->input_2p_en_bit);
+	}
+	if (dpi->conf->mt6897_dp_intf) {
+		writel(DIV_ROUND_UP(vm.hactive, dpi->conf->pixels_per_iter) *
+		       vm.vactive, dpi->regs + MT6897_DP_INTF_BUF_TIMES);
+		mtk_dpi_mask(dpi, MT6897_DP_INTF_BUF_CON,
+			     MT6897_DP_INTF_BUF_ENABLE | MT6897_DP_INTF_BUF_NO_BLOCK,
+			     MT6897_DP_INTF_BUF_ENABLE | MT6897_DP_INTF_BUF_NO_BLOCK);
+		writel(0, dpi->regs + MT6897_DP_INTF_NP_SEL);
 	}
 	mtk_dpi_sw_reset(dpi, false);
 
@@ -883,6 +911,10 @@ mtk_dpi_bridge_mode_valid(struct drm_bridge *bridge,
 
 	if (mode->clock > dpi->conf->max_clock_khz)
 		return MODE_CLOCK_HIGH;
+
+	if (dpi->conf->mt6897_dp_intf &&
+	    ((mode->hsync_start | mode->hsync_end | mode->htotal | mode->hdisplay) & 3))
+		return MODE_H_ILLEGAL;
 
 	return MODE_OK;
 }
@@ -1251,6 +1283,27 @@ static const struct mtk_dpi_conf mt8195_dpintf_conf = {
 	.input_2p_en_bit = DPINTF_INPUT_2P_EN,
 };
 
+static const struct mtk_dpi_factor dpi_factor_mt6897_dp_intf[] = {
+	{ U32_MAX, 4 },
+};
+
+static const u32 mt6897_dp_intf_output_fmts[] = { MEDIA_BUS_FMT_RGB888_1X24 };
+
+static const struct mtk_dpi_conf mt6897_dpintf_conf = {
+	.dpi_factor = dpi_factor_mt6897_dp_intf,
+	.num_dpi_factor = ARRAY_SIZE(dpi_factor_mt6897_dp_intf),
+	.max_clock_khz = 148500,
+	.output_fmts = mt6897_dp_intf_output_fmts,
+	.num_output_fmts = ARRAY_SIZE(mt6897_dp_intf_output_fmts),
+	.pixels_per_iter = 4,
+	.dimension_mask = DPINTF_HPW_MASK,
+	.hvsize_mask = DPINTF_HSIZE_MASK,
+	.channel_swap_shift = DPINTF_CH_SWAP,
+	.yuv422_en_bit = DPINTF_YUV422_EN,
+	.csc_enable_bit = DPINTF_CSC_ENABLE,
+	.mt6897_dp_intf = true,
+};
+
 static int mtk_dpi_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1295,6 +1348,19 @@ static int mtk_dpi_probe(struct platform_device *pdev)
 	if (IS_ERR(dpi->engine_clk))
 		return dev_err_probe(dev, PTR_ERR(dpi->engine_clk),
 				     "Failed to get engine clock\n");
+
+	if (dpi->conf->mt6897_dp_intf) {
+		dpi->dp_clks[0].id = "output";
+		dpi->dp_clks[1].id = "relay-in";
+		dpi->dp_clks[2].id = "relay-out";
+		ret = devm_clk_bulk_get(dev, ARRAY_SIZE(dpi->dp_clks), dpi->dp_clks);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to get DP output clocks\n");
+
+		ret = devm_pm_runtime_enable(dev);
+		if (ret)
+			return ret;
+	}
 
 	dpi->pixel_clk = devm_clk_get(dev, "pixel");
 	if (IS_ERR(dpi->pixel_clk))
@@ -1341,6 +1407,7 @@ static void mtk_dpi_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id mtk_dpi_of_ids[] = {
+	{ .compatible = "mediatek,mt6897-dp-intf", .data = &mt6897_dpintf_conf },
 	{ .compatible = "mediatek,mt2701-dpi", .data = &mt2701_conf },
 	{ .compatible = "mediatek,mt8173-dpi", .data = &mt8173_conf },
 	{ .compatible = "mediatek,mt8183-dpi", .data = &mt8183_conf },

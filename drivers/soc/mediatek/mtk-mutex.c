@@ -64,9 +64,13 @@
 #define MT8186_MUTEX_MOD_DISP_RDMA1		17
 
 #define MT6897_MUTEX_MOD_DISP_OVL0_2L		0
+#define MT6897_MUTEX_MOD_DISP_OVL2_2L		2
 #define MT6897_MUTEX_MOD_OVLSYS_DLO_ASYNC3	15
+#define MT6897_MUTEX_MOD_OVLSYS_DLO_ASYNC5	17
 
 #define MT6897_MUTEX_MOD_DISP_DLI_ASYNC0	9
+#define MT6897_MUTEX_MOD_DISP_DLI_ASYNC2	11
+#define MT6897_MUTEX_MOD_DISP_DP_INTF0		17
 #define MT6897_MUTEX_MOD_DISP_DSC0		18
 #define MT6897_MUTEX_MOD_DISP_DSI0		20
 
@@ -371,6 +375,7 @@ struct mtk_mutex_data {
 	const u8 *mutex_mod_relay;
 	/* The DSI host of this controller is one of the modules as well */
 	const u8 mutex_mod_dsi;
+	const u32 dp_intf0_mutex_mod;
 	const u8 *mutex_table_mod;
 	const u16 *mutex_sof;
 	const u16 mutex_mod_reg;
@@ -440,11 +445,13 @@ static const u8 mt6897_dispsys_mutex_mod_relay[DDP_COMPONENT_ID_MAX] = {
 static const u8 mt6897_ovlsys_mutex_mod[DDP_COMPONENT_ID_MAX] = {
 	[DDP_COMPONENT_OVL_2L0] = MT6897_MUTEX_MOD_DISP_OVL0_2L,
 	[DDP_COMPONENT_OVL_2L1] = MT6897_MUTEX_MOD_DISP_OVL0_2L,
+	[DDP_COMPONENT_OVL_2L2] = MT6897_MUTEX_MOD_DISP_OVL2_2L,
 };
 
 static const u8 mt6897_ovlsys_mutex_mod_relay[DDP_COMPONENT_ID_MAX] = {
 	[DDP_COMPONENT_OVL_2L0] = MT6897_MUTEX_MOD_OVLSYS_DLO_ASYNC3,
 	[DDP_COMPONENT_OVL_2L1] = MT6897_MUTEX_MOD_OVLSYS_DLO_ASYNC3,
+	[DDP_COMPONENT_OVL_2L2] = MT6897_MUTEX_MOD_OVLSYS_DLO_ASYNC5,
 };
 
 static const u8 mt8167_mutex_mod[DDP_COMPONENT_ID_MAX] = {
@@ -731,12 +738,14 @@ static const u16 mt6795_mutex_sof[DDP_MUTEX_SOF_MAX] = {
 static const u16 mt6897_dispsys_mutex_sof[DDP_MUTEX_SOF_MAX] = {
 	[MUTEX_SOF_SINGLE_MODE] = MUTEX_SOF_SINGLE_MODE,
 	[MUTEX_SOF_DSI0] = MT6897_MUTEX_SOF_DSI0 | MT6897_MUTEX_EOF_DSI0,
+	[MUTEX_SOF_DP_INTF0] = 2 | (2 << 6),
 };
 
 static const u16 mt6897_ovlsys_mutex_sof[DDP_MUTEX_SOF_MAX] = {
 	[MUTEX_SOF_SINGLE_MODE] = MUTEX_SOF_SINGLE_MODE,
 	[MUTEX_SOF_DSI0] = MT6897_OVLSYS_MUTEX_SOF_DSI0 | MT6897_OVLSYS_MUTEX_EOF_DSI0,
 	[MUTEX_SOF_DSI1] = MT6897_OVLSYS_MUTEX_SOF_DSI1 | MT6897_OVLSYS_MUTEX_EOF_DSI1,
+	[MUTEX_SOF_DP_INTF0] = 3 | (3 << 6),
 };
 
 static const u16 mt8167_mutex_sof[DDP_MUTEX_SOF_MAX] = {
@@ -823,6 +832,8 @@ static const struct mtk_mutex_data mt6897_dispsys_mutex_driver_data = {
 	.mutex_mod = mt6897_dispsys_mutex_mod,
 	.mutex_mod_relay = mt6897_dispsys_mutex_mod_relay,
 	.mutex_mod_dsi = MT6897_MUTEX_MOD_DISP_DSI0,
+	.dp_intf0_mutex_mod = BIT(MT6897_MUTEX_MOD_DISP_DP_INTF0) |
+			      BIT(MT6897_MUTEX_MOD_DISP_DLI_ASYNC2),
 	.mutex_sof = mt6897_dispsys_mutex_sof,
 	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
 	.mutex_mod1_reg = MT8183_MUTEX0_MOD1,
@@ -1075,6 +1086,12 @@ void mtk_mutex_add_comp(struct mtk_mutex *mutex,
 		writel_relaxed(reg, mtx->regs + offset);
 	}
 
+	if (id == DDP_COMPONENT_DP_INTF0 && mtx->data->dp_intf0_mutex_mod) {
+		offset = DISP_REG_MUTEX_MOD(mtx, 0, mutex->id);
+		reg = readl_relaxed(mtx->regs + offset);
+		writel_relaxed(reg | mtx->data->dp_intf0_mutex_mod, mtx->regs + offset);
+	}
+
 	writel_relaxed(mtx->data->mutex_sof[sof_id],
 		       mtx->regs +
 		       DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id));
@@ -1111,6 +1128,11 @@ void mtk_mutex_remove_comp(struct mtk_mutex *mutex,
 			reg = readl_relaxed(mtx->regs + offset);
 			reg &= ~BIT(mtx->data->mutex_mod_dsi % 32);
 			writel_relaxed(reg, mtx->regs + offset);
+		}
+		if (id == DDP_COMPONENT_DP_INTF0 && mtx->data->dp_intf0_mutex_mod) {
+			offset = DISP_REG_MUTEX_MOD(mtx, 0, mutex->id);
+			reg = readl_relaxed(mtx->regs + offset);
+			writel_relaxed(reg & ~mtx->data->dp_intf0_mutex_mod, mtx->regs + offset);
 		}
 		break;
 	default:

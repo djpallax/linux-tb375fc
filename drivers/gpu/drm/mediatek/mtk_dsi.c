@@ -1517,6 +1517,19 @@ struct drm_dsc_config *mtk_dsi_get_dsc_config(struct device *dev)
 	return dsi->dsc;
 }
 
+void mtk_dsi_update_dual_vfp(struct device *dev, unsigned int vfp)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+	struct mtk_dsi *second = dsi->second_link;
+
+	mutex_lock(&mtk_dsi_link_lock);
+	dsi->vm.vfront_porch = vfp;
+	second->vm.vfront_porch = vfp;
+	writel(vfp, second->regs + DSI_VFP_NL);
+	writel(vfp, dsi->regs + DSI_VFP_NL);
+	mutex_unlock(&mtk_dsi_link_lock);
+}
+
 /**
  * mtk_dsi_set_second_link() - Make a host the second link of another one
  * @dev:    The first link, with the encoder and the commands of the panel
