@@ -1,0 +1,565 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MediaTek SPMI PMICs Driver
+ *
+ * Copyright (c) 2024 MediaTek Inc.
+ * Copyright (c) 2025 Collabora Ltd
+ *
+ * Authors:
+ * AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>
+ */
+
+#include <linux/device.h>
+#include <linux/errno.h>
+#include <linux/gfp.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqchip/chained_irq.h>
+#include <linux/irqdomain.h>
+#include <linux/kernel.h>
+#include <linux/mfd/mt63x3_spmi/registers.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_device.h>
+#include <linux/of_irq.h>
+#include <linux/of_platform.h>
+#include <linux/regmap.h>
+#include <linux/spmi.h>
+#include <linux/types.h>
+
+#define MTK_SPMI_PMIC_VAL_BITS		8
+#define MTK_SPMI_PMIC_REG_CHIP_ID	0xb
+#define MTK_SPMI_PMIC_RCS_IRQ_DONE	0x41b
+
+/* The MT6685 has one interrupt, the one of its RTC, in bit 0 */
+#define MT6685_REG_SCK_TOP_INT_CON0	0x528
+#define MT6685_REG_SCK_TOP_INT_STATUS0	0x534
+
+/**
+ * struct mtk_spmi_pmic_irq_grp - Group of interrupts in SPMI PMIC
+ * @hwirq_base:   First interrupt number of this group
+ * @num_int_regs: Number of registers for this group of interrupts
+ * @con_reg:      PMIC Interrupt Group Control 0 register
+ * @sta_reg:      PMIC Interrupt Group Status 0 register
+ * @group_num:    PMIC Interrupt Group number - also corresponds to the
+ *                status bit in the global IRQ Control register
+ */
+struct mtk_spmi_pmic_irq_grp {
+	u8 hwirq_base;
+	u8 num_int_regs;
+	u16 con_reg;
+	u16 sta_reg;
+	u8 group_num;
+};
+
+/**
+ * struct mtk_spmi_pmic_variant - SPMI PMIC variant-specific data
+ * @pmic_irq:    Group of interrupts in SPMI PMIC
+ * @num_groups:  Number of groups of interrupts
+ * @con_reg_len: Length in bytes of Control registers, depends on
+ *               existence of SET and CLR registers in the layout
+ * @irq_grp_reg: Global interrupt status register, explains which
+ *               group needs attention because of a group IRQ;
+ *               if this is zero, it means that there is only one
+ *               group and the device has no irqgroup register
+ * @regmap_config: Registers this driver may access, NULL for all of them
+ * @no_chip_id:  The PMIC has no chip ID at MTK_SPMI_PMIC_REG_CHIP_ID to
+ *               read for waking it up
+ * @no_rcs_done: The PMIC has no MTK_SPMI_PMIC_RCS_IRQ_DONE to write after
+ *               its interrupts were handled
+ */
+struct mtk_spmi_pmic_variant {
+	const struct mtk_spmi_pmic_irq_grp *pmic_irq;
+	const struct regmap_config *regmap_config;
+	u8 num_groups;
+	u8 con_reg_len;
+	u8 irq_grp_reg;
+	bool no_chip_id;
+	bool no_rcs_done;
+};
+
+/**
+ * struct mtk_spmi_pmic - Main driver structure
+ * @variant:  SPMI PMIC variant-specific data
+ * @dev:      Handle to SPMI Device
+ * @dom:      IRQ Domain of the PMIC's interrupt controller
+ * @regmap:   Handle to PMIC regmap
+ * @irq:      PMIC chained interrupt
+ */
+struct mtk_spmi_pmic {
+	const struct mtk_spmi_pmic_variant *variant;
+	struct device *dev;
+	struct irq_domain *dom;
+	struct regmap *regmap;
+	int irq;
+};
+
+/*
+ * The groups are sorted by their first interrupt: an interrupt belongs to
+ * the last group starting at or before it, if it falls within that group's
+ * registers.
+ */
+static const struct mtk_spmi_pmic_irq_grp *
+mtk_spmi_pmic_find_irq_grp(const struct mtk_spmi_pmic_variant *variant,
+			   irq_hw_number_t hwirq)
+{
+	const struct mtk_spmi_pmic_irq_grp *irq_grp = NULL;
+
+	for (int i = 0; i < variant->num_groups; i++) {
+		if (hwirq < variant->pmic_irq[i].hwirq_base)
+			break;
+
+		irq_grp = &variant->pmic_irq[i];
+	}
+
+	if (!irq_grp ||
+	    hwirq - irq_grp->hwirq_base >= irq_grp->num_int_regs * MTK_SPMI_PMIC_VAL_BITS)
+		return NULL;
+
+	return irq_grp;
+}
+
+static void mtk_spmi_pmic_irq_set_unmasking(struct irq_data *d, bool unmask)
+{
+	struct mtk_spmi_pmic *pmic = irq_data_get_irq_chip_data(d);
+	const struct mtk_spmi_pmic_variant *variant = pmic->variant;
+	const struct mtk_spmi_pmic_irq_grp *irq_grp;
+	irq_hw_number_t hwirq = irqd_to_hwirq(d);
+	unsigned int offset;
+	u32 con_reg;
+
+	irq_grp = mtk_spmi_pmic_find_irq_grp(variant, hwirq);
+	if (!irq_grp)
+		return;
+
+	/* Each Control register, with its SET and CLR, enables eight interrupts */
+	offset = hwirq - irq_grp->hwirq_base;
+	con_reg = irq_grp->con_reg + variant->con_reg_len * (offset / MTK_SPMI_PMIC_VAL_BITS);
+
+	regmap_assign_bits(pmic->regmap, con_reg, BIT(offset % MTK_SPMI_PMIC_VAL_BITS), unmask);
+}
+
+static void mtk_spmi_pmic_irq_mask(struct irq_data *d)
+{
+	mtk_spmi_pmic_irq_set_unmasking(d, false);
+}
+
+static void mtk_spmi_pmic_irq_unmask(struct irq_data *d)
+{
+	mtk_spmi_pmic_irq_set_unmasking(d, true);
+}
+
+/* The PMIC raises its interrupts through the SPMI controller: wake that one */
+static int mtk_spmi_pmic_irq_set_wake(struct irq_data *d, unsigned int on)
+{
+	struct mtk_spmi_pmic *pmic = irq_data_get_irq_chip_data(d);
+
+	return irq_set_irq_wake(pmic->irq, on);
+}
+
+static struct irq_chip mtk_spmi_pmic_irq_chip = {
+	.name = "mtk-spmi-pmic",
+	.irq_mask = mtk_spmi_pmic_irq_mask,
+	.irq_unmask = mtk_spmi_pmic_irq_unmask,
+	.irq_set_wake = mtk_spmi_pmic_irq_set_wake,
+};
+
+static struct lock_class_key mtk_spmi_pmic_irq_lock_class, mtk_spmi_pmic_irq_request_class;
+
+static int mtk_spmi_pmic_irq_translate(struct irq_domain *d, struct irq_fwspec *fwspec,
+				       unsigned long *out_hwirq, unsigned int *out_type)
+{
+	struct mtk_spmi_pmic *pmic = d->host_data;
+	u32 intsize = fwspec->param_count;
+	u32 *intspec = fwspec->param;
+	unsigned int irq_type_index;
+	unsigned int irq_num_index;
+
+	/*
+	 * Interrupt cell index - For interrupt size 3:
+	 * [0] - SID Interrupt number
+	 * [1] - SPMI PMIC (Sub-)Device Interrupt number
+	 * [2] - Interrupt Type mask
+	 *
+	 * When only two cells are specified the SID Interrupt is not present.
+	 */
+	if (intsize != 2 && intsize != 3) {
+		dev_err(pmic->dev, "Expected IRQ specifier of size 2 or 3, got %u\n", intsize);
+		return -EINVAL;
+	}
+
+	/* irq_num_index refers to the SPMI (Sub-)Device Interrupt number */
+	irq_num_index = intsize - 2;
+	irq_type_index = irq_num_index + 1;
+
+	/*
+	 * For 3 cells, the IRQ number in intspec[0] is ignored on purpose here!
+	 *
+	 * This is because of how at least the first revision of the SPMI 2.0
+	 * controller works in MediaTek SoCs: the controller will raise an
+	 * interrupt for each SID (but doesn't know the details), and the
+	 * specific IRQ number that got raised must be read from the PMIC or
+	 * its sub-device driver.
+	 * It's possible that this will change in the future with a newer
+	 * revision of the SPMI controller, and this is why the device tree
+	 * holds the full interrupt specifier.
+	 *
+	 * out_hwirq: SPMI PMIC (Sub-)Device Interrupt number
+	 * out_type:  Interrupt type sense mask
+	 */
+	*out_hwirq = intspec[irq_num_index];
+	*out_type = intspec[irq_type_index] & IRQ_TYPE_SENSE_MASK;
+
+	if (!mtk_spmi_pmic_find_irq_grp(pmic->variant, *out_hwirq)) {
+		dev_err(pmic->dev, "Interrupt %lu is in no interrupt group\n", *out_hwirq);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int mtk_spmi_pmic_irq_alloc(struct irq_domain *d, unsigned int virq,
+				   unsigned int nr_irqs, void *data)
+{
+	struct mtk_spmi_pmic *pmic = d->host_data;
+	struct irq_fwspec *fwspec = data;
+	irq_hw_number_t hwirq;
+	unsigned int irqtype;
+	int ret;
+
+	ret = mtk_spmi_pmic_irq_translate(d, fwspec, &hwirq, &irqtype);
+	if (ret)
+		return ret;
+
+	for (unsigned int i = 0; i < nr_irqs; i++) {
+		irq_set_lockdep_class(virq + i, &mtk_spmi_pmic_irq_lock_class,
+				      &mtk_spmi_pmic_irq_request_class);
+		irq_domain_set_info(d, virq + i, hwirq + i, &mtk_spmi_pmic_irq_chip,
+				    pmic, handle_level_irq, NULL, NULL);
+	}
+
+	return 0;
+}
+
+static const struct irq_domain_ops mtk_spmi_pmic_irq_domain_ops = {
+	.alloc = mtk_spmi_pmic_irq_alloc,
+	.free = irq_domain_free_irqs_common,
+	.translate = mtk_spmi_pmic_irq_translate,
+};
+
+static int mtk_spmi_pmic_handle_group_irq(struct mtk_spmi_pmic *pmic, int group)
+{
+	const struct mtk_spmi_pmic_irq_grp *irq_grp = &pmic->variant->pmic_irq[group];
+	struct regmap *regmap = pmic->regmap;
+	struct device *dev = pmic->dev;
+	int ret;
+
+	for (int i = 0; i < irq_grp->num_int_regs; i++) {
+		u32 status, saved_status;
+
+		ret = regmap_read(regmap, irq_grp->sta_reg + i, &status);
+		if (ret) {
+			dev_err(dev, "Could not read IRQ status register: %d\n", ret);
+			return ret;
+		}
+
+		if (status == 0)
+			continue;
+
+		saved_status = status;
+		do {
+			irq_hw_number_t hwirq;
+			u8 bit = __ffs(status);
+
+			/* Each register has 8 bits: this is the first IRQ of this group */
+			hwirq = MTK_SPMI_PMIC_VAL_BITS * i;
+
+			/* Offset by this group's start interrupt */
+			hwirq += irq_grp->hwirq_base;
+
+			/* Finally, offset by the fired IRQ's bit number */
+			hwirq += bit;
+
+			status &= ~BIT(bit);
+
+			generic_handle_domain_irq_safe(pmic->dom, hwirq);
+		} while (status);
+
+		/* Clear the interrupts by writing the previous status */
+		regmap_write(regmap, irq_grp->sta_reg + i, saved_status);
+	}
+
+	return 0;
+}
+
+static void mtk_spmi_pmic_handle_chained_irq(struct irq_desc *desc)
+{
+	struct mtk_spmi_pmic *pmic = irq_desc_get_handler_data(desc);
+	const struct mtk_spmi_pmic_variant *variant = pmic->variant;
+	struct irq_chip *chip = irq_desc_get_chip(desc);
+	struct regmap *regmap = pmic->regmap;
+	bool irq_handled = false;
+	int ret;
+	u32 val;
+
+	chained_irq_enter(chip, desc);
+
+	/* If irq_grp_reg is present there are multiple IRQ groups */
+	if (variant->irq_grp_reg > 0) {
+		ret = regmap_read(regmap, variant->irq_grp_reg, &val);
+		if (ret) {
+			dev_err(pmic->dev, "Could not read IRQ group status: %d\n", ret);
+			val = 0;
+		}
+	} else {
+		val = BIT(0);
+	}
+
+	for (int i = 0; i < variant->num_groups; i++) {
+		const struct mtk_spmi_pmic_irq_grp *irq_grp = &variant->pmic_irq[i];
+
+		if (val & BIT(irq_grp->group_num)) {
+			ret = mtk_spmi_pmic_handle_group_irq(pmic, i);
+			if (ret == 0)
+				irq_handled = true;
+		}
+	}
+
+	/* The RCS flag has to be cleared even if the IRQ was not handled. */
+	if (!variant->no_rcs_done) {
+		ret = regmap_write(regmap, MTK_SPMI_PMIC_RCS_IRQ_DONE, 1);
+		if (ret)
+			dev_warn(pmic->dev, "Could not clear RCS flag!\n");
+	}
+
+	/* No group needing attention is very unlikely to happen: let it pass */
+	if (!irq_handled && val)
+		handle_bad_irq(desc);
+
+	chained_irq_exit(chip, desc);
+}
+
+static void mtk_spmi_pmic_irq_remove(void *data)
+{
+	struct mtk_spmi_pmic *pmic = data;
+
+	irq_set_chained_handler_and_data(pmic->irq, NULL, NULL);
+	irq_domain_remove(pmic->dom);
+}
+
+static int mtk_spmi_pmic_irq_init(struct device *dev, struct regmap *regmap,
+				  const struct mtk_spmi_pmic_variant *variant)
+{
+	struct fwnode_handle *fwnode = of_fwnode_handle(dev->of_node);
+	struct mtk_spmi_pmic *pmic;
+	int ret;
+
+	pmic = devm_kzalloc(dev, sizeof(*pmic), GFP_KERNEL);
+	if (!pmic)
+		return -ENOMEM;
+
+	pmic->irq = of_irq_get(dev->of_node, 0);
+	if (pmic->irq <= 0)
+		return dev_err_probe(dev, pmic->irq ?: -ENXIO, "Cannot get IRQ\n");
+
+	pmic->dev = dev;
+	pmic->regmap = regmap;
+	pmic->variant = variant;
+
+	/*
+	 * Mask all interrupts and clear their status: one left enabled by the
+	 * bootloader or by a previous kernel would fire with no handler.
+	 */
+	for (int i = 0; i < variant->num_groups; i++) {
+		const struct mtk_spmi_pmic_irq_grp *irq_grp = &variant->pmic_irq[i];
+
+		for (int j = 0; j < irq_grp->num_int_regs; j++) {
+			ret = regmap_write(regmap, irq_grp->con_reg + variant->con_reg_len * j, 0);
+			if (ret)
+				return dev_err_probe(dev, ret, "Cannot mask interrupts\n");
+
+			ret = regmap_write(regmap, irq_grp->sta_reg + j, U8_MAX);
+			if (ret)
+				return dev_err_probe(dev, ret, "Cannot clear interrupts\n");
+		}
+	}
+
+	if (!variant->no_rcs_done) {
+		ret = regmap_write(regmap, MTK_SPMI_PMIC_RCS_IRQ_DONE, 1);
+		if (ret)
+			return dev_err_probe(dev, ret, "Cannot clear the RCS flag\n");
+	}
+
+	pmic->dom = irq_domain_create_tree(fwnode, &mtk_spmi_pmic_irq_domain_ops, pmic);
+	if (!pmic->dom)
+		return dev_err_probe(dev, -ENOMEM, "Cannot create IRQ domain\n");
+
+	ret = devm_add_action_or_reset(dev, mtk_spmi_pmic_irq_remove, pmic);
+	if (ret)
+		return ret;
+
+	irq_set_chained_handler_and_data(pmic->irq, mtk_spmi_pmic_handle_chained_irq, pmic);
+
+	return 0;
+}
+
+#define MTK_SPMI_PMIC_IRQ_GROUP(pmic, group_name, group_index, first_irq, last_irq)	\
+{											\
+	.hwirq_base = first_irq,							\
+	.num_int_regs = ((last_irq - first_irq) / MTK_SPMI_PMIC_VAL_BITS) + 1,		\
+	.con_reg = pmic##_REG_##group_name##_TOP_INT_CON0,				\
+	.sta_reg = pmic##_REG_##group_name##_TOP_INT_STATUS0,				\
+	.group_num = group_index,							\
+}
+
+static const struct mtk_spmi_pmic_irq_grp mt6363_irq_groups[] = {
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6363, BUCK,	0,  0,   9),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6363, LDO,	1, 16,  40),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6363, PSC,	2, 48,  57),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6363, MISC,	3, 64,  79),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6363, HK,	4, 80,  87),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6363, BM,	6, 88, 107)
+};
+
+static const struct mtk_spmi_pmic_irq_grp mt6368_irq_groups[] = {
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6368, BUCK,	0,  0,  6),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6368, LDO,	1,  8, 26),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6368, MISC,	3, 48, 63),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6368, AUD,	7, 96, 99),
+};
+
+static const struct mtk_spmi_pmic_irq_grp mt6373_irq_groups[] = {
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6373, BUCK,	0,  0,  9),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6373, LDO,	1, 16, 39),
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6373, MISC,	3, 56, 71),
+};
+
+static const struct mtk_spmi_pmic_irq_grp mt6685_irq_groups[] = {
+	MTK_SPMI_PMIC_IRQ_GROUP(MT6685, SCK,	0,  0,  0),
+};
+
+static const struct mtk_spmi_pmic_variant mt6363_variant = {
+	.pmic_irq = mt6363_irq_groups,
+	.num_groups = ARRAY_SIZE(mt6363_irq_groups),
+	.con_reg_len = 3,
+	.irq_grp_reg = MT6363_REG_TOP_INT_STATUS1,
+};
+
+static const struct mtk_spmi_pmic_variant mt6368_variant = {
+	.pmic_irq = mt6368_irq_groups,
+	.num_groups = ARRAY_SIZE(mt6368_irq_groups),
+	.con_reg_len = 3,
+	.irq_grp_reg = MT6368_REG_TOP_INT_STATUS1,
+};
+
+static const struct mtk_spmi_pmic_variant mt6373_variant = {
+	.pmic_irq = mt6373_irq_groups,
+	.num_groups = ARRAY_SIZE(mt6373_irq_groups),
+	.con_reg_len = 3,
+	.irq_grp_reg = MT6373_REG_TOP_INT_STATUS1,
+};
+
+static const struct regmap_config mtk_spmi_regmap_config = {
+	.reg_bits	= 16,
+	.val_bits	= MTK_SPMI_PMIC_VAL_BITS,
+	.max_register	= 0xffff,
+	.fast_io	= true,
+};
+
+static const struct regmap_range mt6685_ranges[] = {
+	regmap_reg_range(MT6685_REG_SCK_TOP_INT_CON0, MT6685_REG_SCK_TOP_INT_CON0),
+	regmap_reg_range(MT6685_REG_SCK_TOP_INT_STATUS0, MT6685_REG_SCK_TOP_INT_STATUS0),
+};
+
+static const struct regmap_access_table mt6685_table = {
+	.yes_ranges	= mt6685_ranges,
+	.n_yes_ranges	= ARRAY_SIZE(mt6685_ranges),
+};
+
+/*
+ * Only the interrupt, so that debugfs can't read the registers of the RTC
+ * that clear when read.
+ */
+static const struct regmap_config mt6685_regmap_config = {
+	.reg_bits	= 16,
+	.val_bits	= MTK_SPMI_PMIC_VAL_BITS,
+	.max_register	= MT6685_REG_SCK_TOP_INT_STATUS0,
+	.rd_table	= &mt6685_table,
+	.wr_table	= &mt6685_table,
+	.fast_io	= true,
+};
+
+/*
+ * Neither of the registers the others have for waking the PMIC up and for
+ * ending an interrupt are known for this one, and the MediaTek drivers use
+ * neither. Its control registers are 16 bits wide, each with a SET and a CLR.
+ */
+static const struct mtk_spmi_pmic_variant mt6685_variant = {
+	.pmic_irq = mt6685_irq_groups,
+	.num_groups = ARRAY_SIZE(mt6685_irq_groups),
+	.con_reg_len = 6,
+	.regmap_config = &mt6685_regmap_config,
+	.no_chip_id = true,
+	.no_rcs_done = true,
+};
+
+static int mtk_spmi_pmic_probe(struct spmi_device *sdev)
+{
+	const struct mtk_spmi_pmic_variant *variant;
+	struct device *dev = &sdev->dev;
+	struct regmap *regmap;
+	unsigned int chip_id;
+	int ret;
+
+	/*
+	 * Without interrupts, the sub-devices need nothing from here. The
+	 * MT6685 is an interrupt controller only where something takes its
+	 * interrupt.
+	 */
+	variant = device_get_match_data(dev);
+	if (!variant || !of_property_present(dev->of_node, "interrupt-controller"))
+		return devm_of_platform_populate(dev);
+
+	regmap = devm_regmap_init_spmi_ext(sdev, variant->regmap_config ?:
+					   &mtk_spmi_regmap_config);
+	if (IS_ERR(regmap))
+		return PTR_ERR(regmap);
+
+	/*
+	 * The first access may fail if the bootloader left the PMIC in sleep
+	 * mode: wake it up with a read and ignore the result, as the MT6363
+	 * regulator driver does.
+	 */
+	if (!variant->no_chip_id)
+		regmap_read(regmap, MTK_SPMI_PMIC_REG_CHIP_ID, &chip_id);
+
+	if (variant->num_groups) {
+		ret = mtk_spmi_pmic_irq_init(dev, regmap, variant);
+		if (ret)
+			return ret;
+	}
+
+	return devm_of_platform_populate(dev);
+}
+
+static const struct of_device_id mtk_pmic_spmi_id_table[] = {
+	{ .compatible = "mediatek,mt6363", .data = &mt6363_variant },
+	{ .compatible = "mediatek,mt6368", .data = &mt6368_variant },
+	{ .compatible = "mediatek,mt6373", .data = &mt6373_variant },
+	{ .compatible = "mediatek,mt6685", .data = &mt6685_variant },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, mtk_pmic_spmi_id_table);
+
+static struct spmi_driver mtk_spmi_pmic_driver = {
+	.probe = mtk_spmi_pmic_probe,
+	.driver = {
+		.name = "mtk-spmi-pmic",
+		.of_match_table = mtk_pmic_spmi_id_table,
+	},
+};
+module_spmi_driver(mtk_spmi_pmic_driver);
+
+MODULE_AUTHOR("AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>");
+MODULE_DESCRIPTION("MediaTek SPMI PMIC driver");
+MODULE_LICENSE("GPL");

@@ -283,6 +283,28 @@ struct mt792x_hif_ops {
 	int (*mcu_init)(struct mt792x_dev *dev);
 	int (*drv_own)(struct mt792x_dev *dev);
 	int (*fw_own)(struct mt792x_dev *dev);
+	/* For a chip whose firmware the bootloader has already loaded */
+	void (*dma_prefetch)(struct mt792x_dev *dev);
+	int (*load_firmware)(struct mt792x_dev *dev);
+	/* For a firmware that can stop sending without saying so */
+	void (*tx_watch)(struct mt792x_dev *dev);
+	int (*set_eeprom)(struct mt792x_dev *dev);
+	/* For a firmware that doesn't take unified commands for these */
+	int (*add_dev)(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+		       bool enable);
+	int (*add_bss)(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+		       bool enable);
+	int (*sta_update)(struct mt792x_dev *dev, struct ieee80211_sta *sta,
+			  struct ieee80211_vif *vif, bool enable,
+			  enum mt76_sta_info_state state);
+	int (*add_key)(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+		       struct mt76_wcid *wcid, struct ieee80211_key_conf *key,
+		       enum set_key_cmd cmd);
+	int (*set_roc)(struct mt792x_phy *phy, struct mt792x_vif *vif,
+		       struct ieee80211_channel *chan, int duration, u8 type,
+		       u8 token_id);
+	int (*abort_roc)(struct mt792x_phy *phy, struct mt792x_vif *vif,
+			 u8 token_id);
 };
 
 struct mt792x_pcie_reg {
@@ -321,6 +343,9 @@ struct mt792x_dev {
 
 	u8 fw_debug;
 	u8 fw_features;
+
+	/* When the firmware last gave frames back */
+	unsigned long last_tx_free;
 
 	struct mt76_connac_pm pm;
 	struct mt76_connac_coredump coredump;

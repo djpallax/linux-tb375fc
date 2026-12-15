@@ -14,6 +14,20 @@ config MT7921E
 
 	  To compile this driver as a module, choose M here.
 
+config MT7921_SOC
+	tristate "MediaTek MT7921 on the SoC bus (MT6897) support"
+	select ARCH_HAS_DMA_OPS
+	select MT7921_COMMON
+	depends on MAC80211
+	depends on MTK_CONNSYS
+	depends on OF_RESERVED_MEM
+	help
+	  This adds support for the 802.11ax 2x2:2SS wireless part of the
+	  connectivity subsystem of the MediaTek MT6897, which is an MT7921
+	  on the SoC bus whose firmware the bootloader loads.
+
+	  To compile this driver as a module, choose M here.
+
 config MT7921S
 	tristate "MediaTek MT7921S (SDIO) support"
 	select MT76_SDIO

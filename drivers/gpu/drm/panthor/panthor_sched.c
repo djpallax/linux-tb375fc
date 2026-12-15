@@ -3032,6 +3032,9 @@ static void update_fdinfo_stats(struct panthor_job *job)
 		if (job->profiling.mask & PANTHOR_DEVICE_PROFILING_TIMESTAMP)
 			fdinfo->time += data->time.after - data->time.before;
 	}
+
+	if (job->profiling.mask & PANTHOR_DEVICE_PROFILING_TIMESTAMP)
+		panthor_devfreq_record_job(group->ptdev, data->time.before, data->time.after);
 }
 
 void panthor_fdinfo_gather_group_samples(struct panthor_file *pfile)
@@ -4042,7 +4045,8 @@ panthor_job_create(struct panthor_file *pfile,
 		}
 	}
 
-	job->profiling.mask = pfile->ptdev->profile_mask;
+	job->profiling.mask = pfile->ptdev->profile_mask |
+			      panthor_devfreq_profile_mask(pfile->ptdev);
 	credits = calc_job_credits(job->profiling.mask);
 	if (credits == 0) {
 		ret = -EINVAL;

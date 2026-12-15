@@ -22,6 +22,7 @@ properties:
   compatible:
     oneOf:
       - enum:
+          - mediatek,mt6897-disp-ovl-2l
           - mediatek,mt8183-disp-ovl-2l
           - mediatek,mt8192-disp-ovl-2l
       - items:
@@ -84,7 +85,17 @@ required:
   - interrupts
   - power-domains
   - clocks
-  - iommus
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: mediatek,mt6897-disp-ovl-2l
+    then:
+      required:
+        - iommus
 
 additionalProperties: false
 

@@ -320,9 +320,12 @@ mt7921_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	mvif->bss_conf.mt76.band_idx = 0;
 	mvif->bss_conf.mt76.wmm_idx = mvif->bss_conf.mt76.idx % MT76_CONNAC_MAX_WMM_SETS;
 
-	ret = mt76_connac_mcu_uni_add_dev(&dev->mphy, &vif->bss_conf,
-					  &mvif->bss_conf.mt76,
-					  &mvif->sta.deflink.wcid, true);
+	if (dev->hif_ops->add_dev)
+		ret = dev->hif_ops->add_dev(dev, vif, true);
+	else
+		ret = mt76_connac_mcu_uni_add_dev(&dev->mphy, &vif->bss_conf,
+						  &mvif->bss_conf.mt76,
+						  &mvif->sta.deflink.wcid, true);
 	if (ret)
 		goto out;
 
@@ -557,6 +560,13 @@ static int mt7921_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		 */
 		if (vif->type != NL80211_IFTYPE_STATION || vif->cfg.assoc)
 			goto out;
+	}
+
+	if (dev->hif_ops->add_key) {
+		err = dev->hif_ops->add_key(dev, vif, wcid, key, cmd);
+		if (!err)
+			mt76_wcid_key_setup(&dev->mt76, wcid, key);
+		goto out;
 	}
 
 	mt76_wcid_key_setup(&dev->mt76, wcid, key);
@@ -870,9 +880,14 @@ int mt7921_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 
 	mt792x_mutex_acquire(dev);
 
-	if (vif->type == NL80211_IFTYPE_STATION && !sta->tdls)
-		mt76_connac_mcu_uni_add_bss(&dev->mphy, vif, &mvif->sta.deflink.wcid,
-					    true, mvif->bss_conf.mt76.ctx);
+	if (vif->type == NL80211_IFTYPE_STATION && !sta->tdls) {
+		if (dev->hif_ops->add_bss)
+			dev->hif_ops->add_bss(dev, vif, true);
+		else
+			mt76_connac_mcu_uni_add_bss(&dev->mphy, vif,
+						    &mvif->sta.deflink.wcid,
+						    true, mvif->bss_conf.mt76.ctx);
+	}
 
 	ewma_avg_signal_init(&msta->deflink.avg_ack_signal);
 
@@ -907,7 +922,9 @@ void mt7921_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 
 		mvif->wep_sta = NULL;
 		ewma_rssi_init(&mvif->bss_conf.rssi);
-		if (!sta->tdls)
+		if (!sta->tdls && dev->hif_ops->add_bss)
+			dev->hif_ops->add_bss(dev, vif, false);
+		else if (!sta->tdls)
 			mt76_connac_mcu_uni_add_bss(&dev->mphy, vif,
 						    &mvif->sta.deflink.wcid, false,
 						    mvif->bss_conf.mt76.ctx);
@@ -1298,6 +1315,7 @@ int mt7921_set_tx_sar_pwr(struct ieee80211_hw *hw,
 
 	return mt76_connac_mcu_set_rate_txpower(mphy);
 }
+EXPORT_SYMBOL_GPL(mt7921_set_tx_sar_pwr);
 
 static int mt7921_set_sar_specs(struct ieee80211_hw *hw,
 				const struct cfg80211_sar_specs *sar)

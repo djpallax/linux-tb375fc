@@ -751,7 +751,7 @@ config KEYBOARD_MT6779
 
 config KEYBOARD_MTK_PMIC
 	tristate "MediaTek PMIC keys support"
-	depends on MFD_MT6397 || COMPILE_TEST
+	depends on MFD_MT6397 || MFD_MTK_SPMI_PMIC || COMPILE_TEST
 	help
 	  Say Y here if you want to use the pmic keys (powerkey/homekey).
 
@@ -767,5 +767,19 @@ config KEYBOARD_CYPRESS_SF
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called cypress-sf.
+
+config KEYBOARD_ONEPLUS_POGO
+	tristate "OnePlus/OPPO/Lenovo tablet pogo-pin keyboard"
+	depends on SERIAL_DEV_BUS && GPIOLIB
+	depends on LEDS_CLASS
+	select INPUT_MT
+	help
+	  Say Y here to enable the magnetic pogo-pin keyboard with touchpad
+	  used by OnePlus Pad 3 Pro / Pad 4, OPPO Pad 5 Pro and Lenovo Xiaoxin
+	  Pad Pro 12.7 (TB375FC).  The keyboard MCU talks a framed protocol over
+	  a half-duplex UART.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called oneplus-pogo-kbd.
 
 endif

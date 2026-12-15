@@ -17,6 +17,20 @@ config MTK_CMDQ
 	  time limitation, such as updating display configuration during the
 	  vblank.
 
+config MTK_CONNSYS
+	tristate "MediaTek connectivity subsystem base power driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on ARM64 && HAVE_ARM_SMCCC
+	depends on OF && REGULATOR && SPMI
+	depends on PINCTRL
+	select REGMAP
+	help
+	  Say yes here to add support for the base part of the connectivity
+	  subsystem of the MediaTek MT6897. It powers the Wi-Fi and Bluetooth
+	  radios of the SoC and their RF chip, with the help of the secure
+	  firmware, and tells the radio drivers where the bootloader has put
+	  their firmware.
+
 config MTK_DEVAPC
 	tristate "Mediatek Device APC Support"
 	help
@@ -60,6 +74,15 @@ config MTK_REGULATOR_COUPLER
 	default ARCH_MEDIATEK
 	depends on REGULATOR
 
+config MTK_MCUPM
+	bool "MediaTek MCUPM time base"
+	depends on ARCH_MEDIATEK && ARM64
+	help
+	  The MCUPM firmware of the MT6897 does not finish its init until the
+	  kernel has given it a time base. Until then the firmware at EL3
+	  rejects every PSCI CPU_SUSPEND, and the CPU idle states in the device
+	  tree are never entered. Say yes on that SoC.
+
 config MTK_MMSYS
 	tristate "MediaTek MMSYS Support"
 	default ARCH_MEDIATEK
@@ -78,6 +101,17 @@ config MTK_SVS
 	  voltage to different power domains(CPU/GPU/CCI) according to
 	  chip process corner, temperatures and other factors. Then DVFS
 	  driver could apply SVS bank voltage to PMIC/Buck.
+
+config MTK_MT6897_VCP
+	tristate "MediaTek MT6897 video coprocessor"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC && IOMMU_API && OF
+	help
+	  Say y or m here for the video coprocessor (VCP) of the MT6897: a
+	  RISC-V core that runs the video codec firmware. The bootloader
+	  loads the firmware. This driver powers the core, has the secure
+	  monitor release its reset and carries the messages between the
+	  firmware and its users, such as the video decoder.
 
 config MTK_SOCINFO
 	tristate "MediaTek SoC Information"

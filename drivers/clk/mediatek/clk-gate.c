@@ -128,6 +128,50 @@ static void mtk_cg_hwv_disable(struct clk_hw *hw)
 	mtk_cg_hwv_set_en(hw, false);
 }
 
+/*
+ * Right after a vote, done may still read as set from the request before it.
+ * So wait for the vote to show in the vote register first, as the MediaTek
+ * driver does. The read before clearing a vote is theirs too: it clears the
+ * idle signal of the voter bus. The block itself is not read.
+ */
+static int mtk_cg_hwv_vote(struct clk_hw *hw, bool enable)
+{
+	struct mtk_clk_gate *cg = to_mtk_clk_gate(hw);
+	const struct mtk_gate_regs *hwv = cg->gate->hwv_regs;
+	u32 bit = BIT(cg->gate->shift);
+	u32 val;
+	int ret;
+
+	if (!enable)
+		regmap_read(cg->regmap_hwv, hwv->clr_ofs, &val);
+
+	regmap_write(cg->regmap_hwv, enable ? hwv->set_ofs : hwv->clr_ofs, bit);
+
+	ret = regmap_read_poll_timeout_atomic(cg->regmap_hwv, hwv->set_ofs, val,
+					      !!(val & bit) == enable, 1,
+					      MTK_WAIT_HWV_DONE_US);
+	if (!ret)
+		ret = regmap_read_poll_timeout_atomic(cg->regmap_hwv,
+						      hwv->sta_ofs, val,
+						      val & bit, 1,
+						      MTK_WAIT_HWV_DONE_US);
+	if (ret)
+		pr_warn_ratelimited("%s: hardware voter did not finish the vote: %d\n",
+				    clk_hw_get_name(hw), ret);
+
+	return ret;
+}
+
+static int mtk_cg_hwv_vote_enable(struct clk_hw *hw)
+{
+	return mtk_cg_hwv_vote(hw, true);
+}
+
+static void mtk_cg_hwv_vote_disable(struct clk_hw *hw)
+{
+	mtk_cg_hwv_vote(hw, false);
+}
+
 static int mtk_cg_enable_no_setclr(struct clk_hw *hw)
 {
 	mtk_cg_clr_bit_no_setclr(hw);
@@ -155,7 +199,8 @@ static void mtk_cg_disable_inv_no_setclr(struct clk_hw *hw)
 static bool mtk_cg_uses_hwv(const struct clk_ops *ops)
 {
 	if (ops == &mtk_clk_gate_hwv_ops_setclr ||
-	    ops == &mtk_clk_gate_hwv_ops_setclr_inv)
+	    ops == &mtk_clk_gate_hwv_ops_setclr_inv ||
+	    ops == &mtk_clk_gate_hwv_ops_setclr_no_status)
 		return true;
 
 	return false;
@@ -188,6 +233,31 @@ const struct clk_ops mtk_clk_gate_hwv_ops_setclr_inv = {
 	.disable	= mtk_cg_hwv_disable,
 };
 EXPORT_SYMBOL_GPL(mtk_clk_gate_hwv_ops_setclr_inv);
+
+/*
+ * For gates in a block that only answers while its power domain is on, where
+ * runtime PM is no option: the power domain needs the gate to come up, or
+ * powering the domain up and down at probe would disturb the display. Without
+ * .is_enabled the clock core goes by the use count: it never reads the block
+ * on its own, and it leaves a gate alone that nobody has enabled.
+ */
+const struct clk_ops mtk_clk_gate_ops_setclr_no_status = {
+	.enable		= mtk_cg_enable,
+	.disable	= mtk_cg_disable,
+};
+EXPORT_SYMBOL_GPL(mtk_clk_gate_ops_setclr_no_status);
+
+const struct clk_ops mtk_clk_gate_ops_setclr_inv_no_status = {
+	.enable		= mtk_cg_enable_inv,
+	.disable	= mtk_cg_disable_inv,
+};
+EXPORT_SYMBOL_GPL(mtk_clk_gate_ops_setclr_inv_no_status);
+
+const struct clk_ops mtk_clk_gate_hwv_ops_setclr_no_status = {
+	.enable		= mtk_cg_hwv_vote_enable,
+	.disable	= mtk_cg_hwv_vote_disable,
+};
+EXPORT_SYMBOL_GPL(mtk_clk_gate_hwv_ops_setclr_no_status);
 
 const struct clk_ops mtk_clk_gate_ops_no_setclr = {
 	.is_enabled	= mtk_cg_bit_is_cleared,

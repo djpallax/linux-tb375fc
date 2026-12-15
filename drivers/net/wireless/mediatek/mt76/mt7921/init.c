@@ -88,7 +88,8 @@ static int __mt7921_init_hardware(struct mt792x_dev *dev)
 	/* force firmware operation mode into normal state,
 	 * which should be set before firmware download stage.
 	 */
-	mt76_wr(dev, MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
+	if (!dev->hif_ops->load_firmware)
+		mt76_wr(dev, MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
 	ret = mt792x_mcu_init(dev);
 	if (ret)
 		goto out;
@@ -108,19 +109,23 @@ out:
 
 static int mt7921_init_hardware(struct mt792x_dev *dev)
 {
-	int ret, i;
+	int ret, i, count;
 
 	set_bit(MT76_STATE_INITIALIZED, &dev->mphy.state);
 
-	for (i = 0; i < MT792x_MCU_INIT_RETRY_COUNT; i++) {
+	/* On the SoC variant the first failure says all there is to know */
+	count = dev->hif_ops->load_firmware ? 1 : MT792x_MCU_INIT_RETRY_COUNT;
+
+	for (i = 0; i < count; i++) {
 		ret = __mt7921_init_hardware(dev);
 		if (!ret)
 			break;
 
-		mt792x_init_reset(dev);
+		if (count > 1)
+			mt792x_init_reset(dev);
 	}
 
-	if (i == MT792x_MCU_INIT_RETRY_COUNT) {
+	if (i == count) {
 		dev_err(dev->mt76.dev, "hardware init failed\n");
 		return ret;
 	}
@@ -208,7 +213,8 @@ int mt7921_register_device(struct mt792x_dev *dev)
 	dev->pm.stats.last_doze_event = jiffies;
 
 	if (!mt76_is_usb(&dev->mt76) &&
-	    !is_mt7902(&dev->mt76)) {
+	    !is_mt7902(&dev->mt76) &&
+	    !dev->hif_ops->load_firmware) {
 		dev->pm.enable_user = true;
 		dev->pm.enable = true;
 		dev->pm.ds_enable_user = true;
@@ -227,6 +233,13 @@ int mt7921_register_device(struct mt792x_dev *dev)
 	ret = mt792x_init_wiphy(hw);
 	if (ret)
 		return ret;
+
+	/*
+	 * This firmware is not asked to watch the beacons, and stays connected
+	 * when it stops sending. mac80211 has to find out by asking the AP.
+	 */
+	if (dev->hif_ops->load_firmware)
+		__clear_bit(IEEE80211_HW_CONNECTION_MONITOR, hw->flags);
 
 	hw->wiphy->reg_notifier = mt7921_regd_notifier;
 	dev->mphy.sband_2g.sband.ht_cap.cap |=

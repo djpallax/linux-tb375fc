@@ -10,6 +10,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-mapping.h>
 
@@ -231,6 +232,36 @@ static const unsigned int mt8195_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DP_INTF1,
 };
 
+/*
+ * Each pipe goes from its ovlsys to its dispsys. The DSC is on the path for this
+ * SoC's only panel, and the picture quality blocks are left out for now.
+ */
+static const unsigned int mt6897_mtk_ddp_main[] = {
+	DDP_COMPONENT_OVL_2L0,
+	DDP_COMPONENT_DSC0,
+	DDP_COMPONENT_DSI0,
+	DDP_COMPONENT_OVL_2L1,
+	DDP_COMPONENT_DSC1,
+	DDP_COMPONENT_DSI1,
+};
+
+enum {
+	MT6897_DISPSYS0,
+	MT6897_DISPSYS1,
+	MT6897_OVLSYS0,
+	MT6897_OVLSYS1,
+	MT6897_NUM_CONTROLLERS,
+};
+
+static const u8 mt6897_main_controllers[] = {
+	MT6897_OVLSYS0,
+	MT6897_DISPSYS0,
+	MT6897_DISPSYS0,
+	MT6897_OVLSYS1,
+	MT6897_DISPSYS1,
+	MT6897_DISPSYS1,
+};
+
 static const struct mtk_mmsys_driver_data mt2701_mmsys_driver_data = {
 	.main_path = mt2701_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt2701_mtk_ddp_main),
@@ -256,6 +287,15 @@ static const struct mtk_mmsys_driver_data mt2712_mmsys_driver_data = {
 	.ext_len = ARRAY_SIZE(mt2712_mtk_ddp_ext),
 	.third_path = mt2712_mtk_ddp_third,
 	.third_len = ARRAY_SIZE(mt2712_mtk_ddp_third),
+	.mmsys_dev_num = 1,
+};
+
+static const struct mtk_mmsys_driver_data mt6897_mmsys_driver_data = {
+	.main_path = mt6897_mtk_ddp_main,
+	.main_len = ARRAY_SIZE(mt6897_mtk_ddp_main),
+	.main_controllers = mt6897_main_controllers,
+	.num_controllers = MT6897_NUM_CONTROLLERS,
+	.second_pipe = 3,
 	.mmsys_dev_num = 1,
 };
 
@@ -338,6 +378,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	  .data = &mt7623_mmsys_driver_data},
 	{ .compatible = "mediatek,mt2712-mmsys",
 	  .data = &mt2712_mmsys_driver_data},
+	{ .compatible = "mediatek,mt6897-dispsys0",
+	  .data = &mt6897_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8167-mmsys",
 	  .data = &mt8167_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8173-mmsys",
@@ -619,6 +661,72 @@ static int compare_dev(struct device *dev, void *data)
 	return dev == (struct device *)data;
 }
 
+/*
+ * The other display controllers of a path have no display driver, but their
+ * routes and mutexes are in use. Their devices can be here without their driver.
+ */
+static struct device *mtk_drm_get_controller_dev(struct device_node *node)
+{
+	struct platform_device *pdev;
+
+	pdev = of_find_device_by_node(node);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	if (!platform_get_drvdata(pdev)) {
+		put_device(&pdev->dev);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+
+	return &pdev->dev;
+}
+
+static void mtk_drm_put_controllers(struct mtk_drm_private *private)
+{
+	int i;
+
+	for (i = 0; i < private->data->num_controllers; i++) {
+		if (private->controller_mutex_dev[i])
+			put_device(private->controller_mutex_dev[i]);
+		if (private->controller_mmsys_dev[i])
+			put_device(private->controller_mmsys_dev[i]);
+		private->controller_mutex_dev[i] = NULL;
+		private->controller_mmsys_dev[i] = NULL;
+	}
+}
+
+static int mtk_drm_get_controllers(struct device *dev)
+{
+	struct mtk_drm_private *private = dev_get_drvdata(dev);
+	struct device *mutex_dev, *mmsys_dev;
+	int i;
+
+	for (i = 0; i < private->data->num_controllers; i++) {
+		if (!private->controller_mutex_node[i] ||
+		    !private->controller_mmsys_node[i]) {
+			dev_err(dev, "Missing display controller %d\n", i);
+			mtk_drm_put_controllers(private);
+			return -ENODEV;
+		}
+
+		mutex_dev = mtk_drm_get_controller_dev(private->controller_mutex_node[i]);
+		if (IS_ERR(mutex_dev)) {
+			mtk_drm_put_controllers(private);
+			return PTR_ERR(mutex_dev);
+		}
+		private->controller_mutex_dev[i] = mutex_dev;
+
+		mmsys_dev = mtk_drm_get_controller_dev(private->controller_mmsys_node[i]);
+		if (IS_ERR(mmsys_dev)) {
+			mtk_drm_put_controllers(private);
+			return PTR_ERR(mmsys_dev);
+		}
+		private->controller_mmsys_dev[i] = mmsys_dev;
+	}
+
+	return 0;
+}
+
 static int mtk_drm_bind(struct device *dev)
 {
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
@@ -626,11 +734,16 @@ static int mtk_drm_bind(struct device *dev)
 	struct drm_device *drm;
 	int ret, i;
 
+	ret = mtk_drm_get_controllers(dev);
+	if (ret)
+		return ret;
+
 	pdev = of_find_device_by_node(private->mutex_node);
 	if (!pdev) {
 		dev_err(dev, "Waiting for disp-mutex device %pOF\n",
 			private->mutex_node);
 		of_node_put(private->mutex_node);
+		mtk_drm_put_controllers(private);
 		return -EPROBE_DEFER;
 	}
 
@@ -640,6 +753,7 @@ static int mtk_drm_bind(struct device *dev)
 
 	if (!mtk_drm_get_all_drm_priv(dev)) {
 		put_device(private->mutex_dev);
+		mtk_drm_put_controllers(private);
 		return 0;
 	}
 
@@ -668,6 +782,9 @@ static int mtk_drm_bind(struct device *dev)
 
 	drm_client_setup(drm, NULL);
 
+	/* The display is restored without the VT switch of the system sleep */
+	pm_vt_switch_required(dev, false);
+
 	return 0;
 
 err_deinit:
@@ -679,6 +796,7 @@ err_free:
 		private->all_drm_private[i]->drm = NULL;
 err_put_dev:
 	put_device(private->mutex_dev);
+	mtk_drm_put_controllers(private);
 	return ret;
 }
 
@@ -688,10 +806,12 @@ static void mtk_drm_unbind(struct device *dev)
 
 	/* for multi mmsys dev, unregister drm dev in mmsys master */
 	if (private->drm_master) {
+		pm_vt_switch_unregister(dev);
 		drm_dev_unregister(private->drm);
 		mtk_drm_kms_deinit(private->drm);
 		drm_dev_put(private->drm);
 		put_device(private->mutex_dev);
+		mtk_drm_put_controllers(private);
 	}
 	private->mtk_drm_bound = false;
 	private->drm_master = false;
@@ -728,6 +848,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_DITHER },
 	{ .compatible = "mediatek,mt8183-disp-dither",
 	  .data = (void *)MTK_DISP_DITHER },
+	{ .compatible = "mediatek,mt6897-disp-dsc",
+	  .data = (void *)MTK_DISP_DSC },
 	{ .compatible = "mediatek,mt8195-disp-dsc",
 	  .data = (void *)MTK_DISP_DSC },
 	{ .compatible = "mediatek,mt8167-disp-gamma",
@@ -743,6 +865,10 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt2701-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt2712-disp-mutex",
+	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt6897-disp-mutex",
+	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt6897-ovlsys-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8167-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
@@ -774,6 +900,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_OVL },
 	{ .compatible = "mediatek,mt8195-disp-ovl",
 	  .data = (void *)MTK_DISP_OVL },
+	{ .compatible = "mediatek,mt6897-disp-ovl-2l",
+	  .data = (void *)MTK_DISP_OVL_2L },
 	{ .compatible = "mediatek,mt8183-disp-ovl-2l",
 	  .data = (void *)MTK_DISP_OVL_2L },
 	{ .compatible = "mediatek,mt8192-disp-ovl-2l",
@@ -819,6 +947,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt8195-dpi",
 	  .data = (void *)MTK_DPI },
 	{ .compatible = "mediatek,mt2701-dsi",
+	  .data = (void *)MTK_DSI },
+	{ .compatible = "mediatek,mt6897-dsi",
 	  .data = (void *)MTK_DSI },
 	{ .compatible = "mediatek,mt8173-dsi",
 	  .data = (void *)MTK_DSI },
@@ -1128,6 +1258,14 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		enum mtk_ddp_comp_type comp_type;
 		int comp_id;
 
+		if (private->data->num_controllers) {
+			int id = of_alias_get_id(node, "mmsys");
+
+			if (id >= 0 && id < private->data->num_controllers &&
+			    of_device_is_available(node))
+				private->controller_mmsys_node[id] = of_node_get(node);
+		}
+
 		ret = mtk_drm_of_get_ddp_comp_type(node, &comp_type);
 		if (ret)
 			continue;
@@ -1142,6 +1280,9 @@ static int mtk_drm_probe(struct platform_device *pdev)
 			int id;
 
 			id = of_alias_get_id(node, "mutex");
+			if (id >= 0 && id < private->data->num_controllers)
+				private->controller_mutex_node[id] = of_node_get(node);
+
 			if (id < 0 || id == private->data->mmsys_id) {
 				private->mutex_node = of_node_get(node);
 				dev_dbg(dev, "get mutex for mmsys %d", private->data->mmsys_id);
@@ -1169,6 +1310,7 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		if (comp_type == MTK_DISP_AAL ||
 		    comp_type == MTK_DISP_CCORR ||
 		    comp_type == MTK_DISP_COLOR ||
+		    comp_type == MTK_DISP_DSC ||
 		    comp_type == MTK_DISP_GAMMA ||
 		    comp_type == MTK_DISP_MERGE ||
 		    comp_type == MTK_DISP_OVL ||
@@ -1215,6 +1357,10 @@ err_node:
 	of_node_put(private->mutex_node);
 	for (i = 0; i < DDP_COMPONENT_DRM_ID_MAX; i++)
 		of_node_put(private->comp_node[i]);
+	for (i = 0; i < MTK_DRM_MAX_CONTROLLERS; i++) {
+		of_node_put(private->controller_mutex_node[i]);
+		of_node_put(private->controller_mmsys_node[i]);
+	}
 	return ret;
 }
 
@@ -1234,6 +1380,10 @@ static void mtk_drm_remove(struct platform_device *pdev)
 	of_node_put(private->mutex_node);
 	for (i = 0; i < DDP_COMPONENT_DRM_ID_MAX; i++)
 		of_node_put(private->comp_node[i]);
+	for (i = 0; i < MTK_DRM_MAX_CONTROLLERS; i++) {
+		of_node_put(private->controller_mutex_node[i]);
+		of_node_put(private->controller_mmsys_node[i]);
+	}
 }
 
 static void mtk_drm_shutdown(struct platform_device *pdev)
@@ -1285,6 +1435,7 @@ static struct platform_driver * const mtk_drm_drivers[] = {
 	&mtk_disp_aal_driver,
 	&mtk_disp_ccorr_driver,
 	&mtk_disp_color_driver,
+	&mtk_disp_dsc_driver,
 	&mtk_disp_gamma_driver,
 	&mtk_disp_merge_driver,
 	&mtk_disp_ovl_adaptor_driver,
