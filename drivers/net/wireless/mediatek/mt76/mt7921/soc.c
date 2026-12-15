@@ -1320,6 +1320,9 @@ static const struct mt792x_irq_map mt7921_soc_irq_map = {
 				     HOST_TX_DONE_INT_ENA17,
 	},
 	.rx = {
+		.all_complete_mask = HOST_RX_DONE_INT_ENA0 |
+				     HOST_RX_DONE_INT_ENA2 |
+				     HOST_RX_DONE_INT_ENA3,
 		.data_complete_mask = HOST_RX_DONE_INT_ENA0,
 		.wm_complete_mask = HOST_RX_DONE_INT_ENA2,
 		.wm2_complete_mask = HOST_RX_DONE_INT_ENA3,
