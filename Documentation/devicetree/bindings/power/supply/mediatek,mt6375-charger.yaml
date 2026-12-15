@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/mediatek,mt6375-charger.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6375 Battery Charger
+
+maintainers:
+  - buntOS contributors <buntos@localhost>
+
+description:
+  This module is part of the MT6375 MFD device. It charges the battery and
+  has a boost that sources USB VBUS from the battery. Charging stays as the
+  bootloader set it unless both monitored-battery and mediatek,fuel-gauge are
+  there.
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    const: mediatek,mt6375-charger
+
+  monitored-battery:
+    description:
+      The battery. It has to give the constant charge voltage and current, the
+      termination current, the over-voltage threshold and the operating range.
+
+  mediatek,fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The power supply that reports the temperature and voltage of the battery.
+      Charging stops when that stops working.
+
+  mediatek,usb-port:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The power supply of the USB port controller, which tells how much current
+      the port can give. Without it the input stays at the USB default.
+
+  mediatek,charge-pump:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      A charge pump to charge through directly from a PPS source, within the
+      limits of this charger's policy. Used only when the direct_charge module
+      parameter is on.
+
+  mediatek,connector-thermal-zone:
+    $ref: /schemas/types.yaml#/definitions/string
+    description:
+      The name of the thermal zone of the sensor at the USB connector. While
+      that cannot be read the input stays at the USB default. When it reads too
+      hot charging stops and the input goes down until it has cooled down.
+
+  mediatek,vbus-protect-gpios:
+    maxItems: 1
+    description:
+      What the board has to protect VBUS when the USB connector gets too hot.
+      It is asserted for as long as that lasts.
+
+  usb-otg-vbus-regulator:
+    type: object
+    $ref: /schemas/regulator/regulator.yaml#
+    description:
+      The boost. It runs at 5 V with a current limit of 1.8 A.
+    unevaluatedProperties: false
+
+    properties:
+      regulator-min-microvolt:
+        const: 5000000
+
+      regulator-max-microvolt:
+        const: 5000000
+
+      vbus-switch-supply:
+        description:
+          A switch between the boost and the USB connector that has to close
+          before the boost starts and open after it stops.
+
+required:
+  - compatible
+
+unevaluatedProperties: false

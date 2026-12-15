@@ -27,6 +27,10 @@ properties:
               - mediatek,mt6779-mmsys
               - mediatek,mt6795-mmsys
               - mediatek,mt6797-mmsys
+              - mediatek,mt6897-dispsys0
+              - mediatek,mt6897-dispsys1
+              - mediatek,mt6897-ovlsys0
+              - mediatek,mt6897-ovlsys1
               - mediatek,mt8167-mmsys
               - mediatek,mt8173-mmsys
               - mediatek,mt8183-mmsys
@@ -93,6 +97,13 @@ properties:
   '#reset-cells':
     const: 1
 
+  mediatek,hardware-voter:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the hardware voter (HWV) register block, which opens and closes
+      some of the clock gates of this block. See
+      Documentation/devicetree/bindings/clock/mediatek,mt6897-clock.yaml
+
   port:
     $ref: /schemas/graph.yaml#/properties/port
     description:
@@ -125,6 +136,23 @@ required:
   - compatible
   - reg
   - "#clock-cells"
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt6897-dispsys0
+              - mediatek,mt6897-dispsys1
+              - mediatek,mt6897-ovlsys0
+              - mediatek,mt6897-ovlsys1
+    then:
+      required:
+        - mediatek,hardware-voter
+    else:
+      properties:
+        mediatek,hardware-voter: false
 
 additionalProperties: false
 

@@ -16,12 +16,14 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
+#include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
 #include "mtk_plane.h"
 
@@ -33,6 +35,18 @@
  * @pending_planes: whether any plane has pending changes to be applied
  * @mmsys_dev: pointer to the mmsys device for configuration registers
  * @mutex: handle to one of the ten disp_mutex streams
+ * @controllers: for a path through more than one display controller, the display
+ *               controller of each component of ddp_comp, or NULL otherwise
+ * @num_controllers: number of display controllers
+ * @controller_mmsys: the mmsys device of each display controller
+ * @controller_mutex: the mutex of each display controller, @mutex is the first
+ * @second_pipe: first component of the second pipe in ddp_comp, or 0 if none
+ * @pipe_width: width of the screen that each pipe has, with a second pipe
+ * @boot_power: this holds the power domains of the bootloader's display, which still
+ *              runs until the first commit, and keeps them on from there: the hardware
+ *              voter of MT6897 does not finish turning them off
+ * @latch_vblanks: with a second pipe, the vblanks that a flip has waited since the
+ *                 layers were last written
  * @ddp_comp_nr: number of components in ddp_comp
  * @ddp_comp: array of pointers the mtk_ddp_comp structures used by this crtc
  *
@@ -61,6 +75,14 @@ struct mtk_crtc {
 	struct device			*mmsys_dev;
 	struct device			*dma_dev;
 	struct mtk_mutex		*mutex;
+	const u8			*controllers;
+	unsigned int			num_controllers;
+	struct device			*controller_mmsys[MTK_DRM_MAX_CONTROLLERS];
+	struct mtk_mutex		*controller_mutex[MTK_DRM_MAX_CONTROLLERS];
+	unsigned int			second_pipe;
+	unsigned int			pipe_width;
+	bool				boot_power;
+	unsigned int			latch_vblanks;
 	unsigned int			ddp_comp_nr;
 	unsigned int			num_conn_routes;
 	const struct mtk_drm_route	*conn_routes;
@@ -126,12 +148,47 @@ static void mtk_drm_finish_page_flip(struct mtk_crtc *mtk_crtc)
 	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 }
 
+/* Only a path through more controllers has its components in other power domains */
+static unsigned int mtk_crtc_num_power_comps(struct mtk_crtc *mtk_crtc)
+{
+	return mtk_crtc->num_controllers ? mtk_crtc->ddp_comp_nr : 1;
+}
+
+static void mtk_crtc_power_off(struct mtk_crtc *mtk_crtc, int num)
+{
+	while (--num >= 0)
+		mtk_ddp_comp_power_off(mtk_crtc->ddp_comp[num]);
+}
+
+static int mtk_crtc_power_on(struct mtk_crtc *mtk_crtc)
+{
+	int i, ret;
+
+	for (i = 0; i < mtk_crtc_num_power_comps(mtk_crtc); i++) {
+		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+		ret = mtk_ddp_comp_power_on(comp);
+		if (ret < 0) {
+			DRM_DEV_ERROR(comp->dev, "Failed to enable power domain: %d\n", ret);
+			mtk_crtc_power_off(mtk_crtc, i);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
 static void mtk_crtc_destroy(struct drm_crtc *crtc)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
 
+	if (mtk_crtc->boot_power)
+		mtk_crtc_power_off(mtk_crtc, mtk_crtc_num_power_comps(mtk_crtc));
+
 	mtk_mutex_put(mtk_crtc->mutex);
+	for (i = 1; i < mtk_crtc->num_controllers; i++)
+		mtk_mutex_put(mtk_crtc->controller_mutex[i]);
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	if (mtk_crtc->cmdq_client.chan) {
 		cmdq_pkt_destroy(&mtk_crtc->cmdq_client, &mtk_crtc->cmdq_handle);
@@ -338,6 +395,216 @@ ddp_cmdq_cb_out:
 }
 #endif
 
+/* Width of the part of the screen each pipe makes */
+static unsigned int mtk_crtc_pipe_width(struct mtk_crtc *mtk_crtc, unsigned int width)
+{
+	return mtk_crtc->second_pipe ? width / 2 : width;
+}
+
+/*
+ * With two pipes a layer goes to the same layer of both overlays, each one with
+ * its part of the screen. The address is the one of the top left pixel the layer
+ * shows, so it only has to move for the pipe that starts somewhere inside.
+ */
+static void mtk_crtc_layer_config(struct mtk_crtc *mtk_crtc, struct mtk_ddp_comp *comp,
+				  unsigned int local_layer,
+				  struct mtk_plane_state *state,
+				  struct cmdq_pkt *cmdq_handle)
+{
+	struct mtk_plane_pending_state *pending = &state->pending;
+	struct mtk_plane_state part = *state;
+	const struct drm_format_info *info;
+	unsigned int mid, right_x, cpp;
+	int left_w, right_w;
+	bool enable;
+
+	if (!mtk_crtc->second_pipe) {
+		mtk_ddp_comp_layer_config(comp, local_layer, state, cmdq_handle);
+		return;
+	}
+
+	mid = mtk_crtc->pipe_width;
+	right_x = max_t(unsigned int, pending->x, mid);
+	left_w = min_t(int, pending->width, (int)mid - (int)pending->x);
+	right_w = (int)(pending->x + pending->width) - (int)right_x;
+	/* An async update can leave a plane outside of the screen */
+	enable = pending->enable && (int)pending->width > 0 && (int)pending->height > 0;
+	info = enable ? drm_format_info(pending->format) : NULL;
+	cpp = info ? info->cpp[0] : 0;
+
+	part.pending.enable = enable && left_w > 0;
+	part.pending.width = max(left_w, 0);
+	mtk_ddp_comp_layer_config(comp, local_layer, &part, cmdq_handle);
+
+	part.pending.enable = enable && right_w > 0;
+	part.pending.width = max(right_w, 0);
+	part.pending.x = right_x - mid;
+	part.pending.addr = pending->addr + (right_x - pending->x) * cpp;
+	mtk_ddp_comp_layer_config(mtk_crtc->ddp_comp[mtk_crtc->second_pipe],
+				  local_layer, &part, cmdq_handle);
+}
+
+static int mtk_crtc_mutex_prepare(struct mtk_crtc *mtk_crtc)
+{
+	int i, ret;
+
+	if (!mtk_crtc->num_controllers)
+		return mtk_mutex_prepare(mtk_crtc->mutex);
+
+	for (i = 0; i < mtk_crtc->num_controllers; i++) {
+		ret = mtk_mutex_prepare(mtk_crtc->controller_mutex[i]);
+		if (ret < 0)
+			goto err_unprepare;
+	}
+
+	return 0;
+
+err_unprepare:
+	while (--i >= 0)
+		mtk_mutex_unprepare(mtk_crtc->controller_mutex[i]);
+
+	return ret;
+}
+
+static void mtk_crtc_mutex_unprepare(struct mtk_crtc *mtk_crtc)
+{
+	int i;
+
+	if (!mtk_crtc->num_controllers) {
+		mtk_mutex_unprepare(mtk_crtc->mutex);
+		return;
+	}
+
+	for (i = mtk_crtc->num_controllers - 1; i >= 0; i--)
+		mtk_mutex_unprepare(mtk_crtc->controller_mutex[i]);
+}
+
+/* The index of the last component of the pipe that holds a component */
+static unsigned int mtk_crtc_pipe_end(struct mtk_crtc *mtk_crtc, unsigned int i)
+{
+	if (mtk_crtc->second_pipe && i < mtk_crtc->second_pipe)
+		return mtk_crtc->second_pipe - 1;
+
+	return mtk_crtc->ddp_comp_nr - 1;
+}
+
+/*
+ * A connection between two controllers has a part in the routes of each. All the
+ * mutexes of a pipe wait for the start of frame of its output, even if the output
+ * is in a controller of its own.
+ */
+static void mtk_crtc_controllers_connect(struct mtk_crtc *mtk_crtc)
+{
+	const u8 *controllers = mtk_crtc->controllers;
+	unsigned int i;
+
+	for (i = 0; i < mtk_crtc->num_controllers; i++)
+		mtk_mutex_clear(mtk_crtc->controller_mutex[i]);
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		unsigned int id = mtk_crtc->ddp_comp[i]->id;
+		unsigned int end = mtk_crtc_pipe_end(mtk_crtc, i);
+		unsigned int ctrl = controllers[i];
+
+		mtk_mutex_add_comp(mtk_crtc->controller_mutex[ctrl], id);
+
+		if (i == end) {
+			unsigned int j;
+
+			for (j = 0; j < i; j++) {
+				unsigned int other = controllers[j];
+				struct mtk_mutex *mutex = mtk_crtc->controller_mutex[other];
+
+				if (mtk_crtc_pipe_end(mtk_crtc, j) == end && other != ctrl)
+					mtk_mutex_add_comp(mutex, id);
+			}
+			continue;
+		}
+
+		mtk_mmsys_ddp_connect(mtk_crtc->controller_mmsys[ctrl], id,
+				      mtk_crtc->ddp_comp[i + 1]->id);
+		if (controllers[i + 1] != ctrl)
+			mtk_mmsys_ddp_connect(mtk_crtc->controller_mmsys[controllers[i + 1]],
+					      id, mtk_crtc->ddp_comp[i + 1]->id);
+	}
+
+	for (i = 0; i < mtk_crtc->num_controllers; i++)
+		mtk_mutex_enable(mtk_crtc->controller_mutex[i]);
+}
+
+static void mtk_crtc_controllers_disconnect(struct mtk_crtc *mtk_crtc)
+{
+	const u8 *controllers = mtk_crtc->controllers;
+	unsigned int i;
+
+	for (i = 0; i < mtk_crtc->num_controllers; i++)
+		mtk_mutex_disable(mtk_crtc->controller_mutex[i]);
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		unsigned int id = mtk_crtc->ddp_comp[i]->id;
+		unsigned int end = mtk_crtc_pipe_end(mtk_crtc, i);
+		unsigned int ctrl = controllers[i];
+
+		mtk_mutex_remove_comp(mtk_crtc->controller_mutex[ctrl], id);
+
+		if (i == end) {
+			unsigned int j;
+
+			for (j = 0; j < i; j++) {
+				unsigned int other = controllers[j];
+				struct mtk_mutex *mutex = mtk_crtc->controller_mutex[other];
+
+				if (mtk_crtc_pipe_end(mtk_crtc, j) == end && other != ctrl)
+					mtk_mutex_remove_comp(mutex, id);
+			}
+			continue;
+		}
+
+		mtk_mmsys_ddp_disconnect(mtk_crtc->controller_mmsys[ctrl], id,
+					 mtk_crtc->ddp_comp[i + 1]->id);
+		if (controllers[i + 1] != ctrl)
+			mtk_mmsys_ddp_disconnect(mtk_crtc->controller_mmsys[controllers[i + 1]],
+						 id, mtk_crtc->ddp_comp[i + 1]->id);
+	}
+}
+
+static bool mtk_crtc_comp_is_dsi(struct mtk_ddp_comp *comp)
+{
+	return comp->id >= DDP_COMPONENT_DSI0 && comp->id <= DDP_COMPONENT_DSI3;
+}
+
+/* Set up the DSC of each pipe, with the config coming from the DSI of that pipe */
+static void mtk_crtc_dsc_setup(struct mtk_crtc *mtk_crtc)
+{
+	struct mtk_ddp_comp *comp_dsi = NULL, *comp_dsc = NULL;
+	struct drm_dsc_config *dsc_cfg;
+	int i;
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+		if (i && i == mtk_crtc->second_pipe) {
+			comp_dsi = NULL;
+			comp_dsc = NULL;
+		}
+
+		if (mtk_crtc_comp_is_dsi(comp))
+			if (!comp_dsi)
+				comp_dsi = comp;
+
+		if (comp->id == DDP_COMPONENT_DSC0 ||
+		    comp->id == DDP_COMPONENT_DSC1)
+			if (!comp_dsc)
+				comp_dsc = comp;
+
+		if (i == mtk_crtc_pipe_end(mtk_crtc, i) && comp_dsc && comp_dsi) {
+			dsc_cfg = mtk_dsi_get_dsc_config(comp_dsi->dev);
+			if (dsc_cfg)
+				mtk_ddp_comp_dsc_setup(comp_dsc, dsc_cfg);
+		}
+	}
+}
+
 static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 {
 	struct drm_crtc *crtc = &mtk_crtc->base;
@@ -352,7 +619,7 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	if (WARN_ON(!crtc->state))
 		return -EINVAL;
 
-	width = crtc->state->adjusted_mode.hdisplay;
+	width = mtk_crtc_pipe_width(mtk_crtc, crtc->state->adjusted_mode.hdisplay);
 	height = crtc->state->adjusted_mode.vdisplay;
 	vrefresh = drm_mode_vrefresh(&crtc->state->adjusted_mode);
 
@@ -377,7 +644,7 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		return ret;
 	}
 
-	ret = mtk_mutex_prepare(mtk_crtc->mutex);
+	ret = mtk_crtc_mutex_prepare(mtk_crtc);
 	if (ret < 0) {
 		drm_err(dev, "Failed to enable mutex clock: %d\n", ret);
 		goto err_pm_runtime_put;
@@ -389,19 +656,33 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		goto err_mutex_unprepare;
 	}
 
-	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
-		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
-					  mtk_crtc->ddp_comp[i + 1]->id))
-			mtk_mmsys_ddp_connect(mtk_crtc->mmsys_dev,
-					      mtk_crtc->ddp_comp[i]->id,
-					      mtk_crtc->ddp_comp[i + 1]->id);
+	mtk_crtc->pipe_width = width;
+
+	/*
+	 * What the bootloader left running can still be running, so the outputs go
+	 * first. They stop at the end of a frame, and the resets below find nothing
+	 * in flight.
+	 */
+	if (mtk_crtc->num_controllers) {
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+			if (mtk_crtc_comp_is_dsi(mtk_crtc->ddp_comp[i]))
+				mtk_ddp_comp_start(mtk_crtc->ddp_comp[i]);
+		mtk_crtc_controllers_connect(mtk_crtc);
+	} else {
+		for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
+			if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
+						  mtk_crtc->ddp_comp[i + 1]->id))
+				mtk_mmsys_ddp_connect(mtk_crtc->mmsys_dev,
+						      mtk_crtc->ddp_comp[i]->id,
+						      mtk_crtc->ddp_comp[i + 1]->id);
+			if (!mtk_ddp_comp_add(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+				mtk_mutex_add_comp(mtk_crtc->mutex,
+						   mtk_crtc->ddp_comp[i]->id);
+		}
 		if (!mtk_ddp_comp_add(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
-			mtk_mutex_add_comp(mtk_crtc->mutex,
-					   mtk_crtc->ddp_comp[i]->id);
+			mtk_mutex_add_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
+		mtk_mutex_enable(mtk_crtc->mutex);
 	}
-	if (!mtk_ddp_comp_add(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
-		mtk_mutex_add_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
-	mtk_mutex_enable(mtk_crtc->mutex);
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
@@ -410,8 +691,11 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 			mtk_ddp_comp_bgclr_in_on(comp);
 
 		mtk_ddp_comp_config(comp, width, height, vrefresh, bpc, NULL);
-		mtk_ddp_comp_start(comp);
+		if (!mtk_crtc->num_controllers || !mtk_crtc_comp_is_dsi(comp))
+			mtk_ddp_comp_start(comp);
 	}
+
+	mtk_crtc_dsc_setup(mtk_crtc);
 
 	/* Initially configure all planes */
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {
@@ -426,14 +710,14 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		plane_state->pending.enable = false;
 		comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
 		if (comp)
-			mtk_ddp_comp_layer_config(comp, local_layer,
-						  plane_state, NULL);
+			mtk_crtc_layer_config(mtk_crtc, comp, local_layer,
+					      plane_state, NULL);
 	}
 
 	return 0;
 
 err_mutex_unprepare:
-	mtk_mutex_unprepare(mtk_crtc->mutex);
+	mtk_crtc_mutex_unprepare(mtk_crtc);
 err_pm_runtime_put:
 	pm_runtime_put(crtc->dev->dev);
 	return ret;
@@ -452,25 +736,29 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 			mtk_ddp_comp_bgclr_in_off(mtk_crtc->ddp_comp[i]);
 	}
 
-	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+	if (mtk_crtc->num_controllers) {
+		mtk_crtc_controllers_disconnect(mtk_crtc);
+	} else {
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+			if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+				mtk_mutex_remove_comp(mtk_crtc->mutex,
+						      mtk_crtc->ddp_comp[i]->id);
+		mtk_mutex_disable(mtk_crtc->mutex);
+		for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
+			if (!mtk_ddp_comp_disconnect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
+						     mtk_crtc->ddp_comp[i + 1]->id))
+				mtk_mmsys_ddp_disconnect(mtk_crtc->mmsys_dev,
+							 mtk_crtc->ddp_comp[i]->id,
+							 mtk_crtc->ddp_comp[i + 1]->id);
+			if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+				mtk_mutex_remove_comp(mtk_crtc->mutex,
+						      mtk_crtc->ddp_comp[i]->id);
+		}
 		if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
-			mtk_mutex_remove_comp(mtk_crtc->mutex,
-					      mtk_crtc->ddp_comp[i]->id);
-	mtk_mutex_disable(mtk_crtc->mutex);
-	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
-		if (!mtk_ddp_comp_disconnect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
-					     mtk_crtc->ddp_comp[i + 1]->id))
-			mtk_mmsys_ddp_disconnect(mtk_crtc->mmsys_dev,
-						 mtk_crtc->ddp_comp[i]->id,
-						 mtk_crtc->ddp_comp[i + 1]->id);
-		if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
-			mtk_mutex_remove_comp(mtk_crtc->mutex,
-					      mtk_crtc->ddp_comp[i]->id);
+			mtk_mutex_remove_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
 	}
-	if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
-		mtk_mutex_remove_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
 	mtk_crtc_ddp_clk_disable(mtk_crtc);
-	mtk_mutex_unprepare(mtk_crtc->mutex);
+	mtk_crtc_mutex_unprepare(mtk_crtc);
 
 	pm_runtime_put(drm->dev);
 
@@ -497,10 +785,15 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 	 * queue update module registers on vblank.
 	 */
 	if (state->pending_config) {
-		mtk_ddp_comp_config(comp, state->pending_width,
-				    state->pending_height,
-				    state->pending_vrefresh, 0,
-				    cmdq_handle);
+		/*
+		 * The hardware init had the same values. This comes from the vblank
+		 * of the first pipe, and would reset the other one in its frame.
+		 */
+		if (!mtk_crtc->second_pipe)
+			mtk_ddp_comp_config(comp, state->pending_width,
+					    state->pending_height,
+					    state->pending_vrefresh, 0,
+					    cmdq_handle);
 
 		if (!cmdq_handle)
 			state->pending_config = false;
@@ -519,9 +812,8 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 			comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
 
 			if (comp)
-				mtk_ddp_comp_layer_config(comp, local_layer,
-							  plane_state,
-							  cmdq_handle);
+				mtk_crtc_layer_config(mtk_crtc, comp, local_layer,
+						      plane_state, cmdq_handle);
 			if (!cmdq_handle)
 				plane_state->pending.config = false;
 		}
@@ -543,9 +835,8 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 			comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
 
 			if (comp)
-				mtk_ddp_comp_layer_config(comp, local_layer,
-							  plane_state,
-							  cmdq_handle);
+				mtk_crtc_layer_config(mtk_crtc, comp, local_layer,
+						      plane_state, cmdq_handle);
 			if (!cmdq_handle)
 				plane_state->pending.async_config = false;
 		}
@@ -553,6 +844,49 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 		if (!cmdq_handle)
 			mtk_crtc->pending_async_planes = false;
 	}
+}
+
+/*
+ * Two pipes have no CMDQ. Their overlays keep each layer register in a shadow copy that
+ * takes the writes, and load it into the working copy at the start of the next frame,
+ * so the registers go out at once, from the commit. Writing them from the vblank
+ * interrupt instead raced the start of the next frame: a CPU slow to take the
+ * interrupt, as one coming back from a power-down idle state, wrote them after it, and
+ * the event went out while the old buffers were still on screen for another frame.
+ * The interrupt now only sends the event, once the overlays are done with the old
+ * buffers.
+ */
+static void mtk_crtc_two_pipes_update(struct mtk_crtc *mtk_crtc, bool needs_vblank)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+
+	if (needs_vblank)
+		mtk_crtc->pending_needs_vblank = true;
+
+	for (i = 0; i < mtk_crtc->layer_nr; i++) {
+		struct mtk_plane_state *plane_state;
+
+		plane_state = to_mtk_plane_state(mtk_crtc->planes[i].state);
+		if (plane_state->pending.dirty) {
+			plane_state->pending.config = true;
+			plane_state->pending.dirty = false;
+			mtk_crtc->pending_planes = true;
+		} else if (plane_state->pending.async_dirty) {
+			plane_state->pending.async_config = true;
+			plane_state->pending.async_dirty = false;
+			mtk_crtc->pending_async_planes = true;
+		}
+	}
+
+	if (mtk_crtc->enabled) {
+		mtk_crtc_ddp_config(&mtk_crtc->base, NULL);
+		mtk_crtc->latch_vblanks = 0;
+	}
+
+	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 }
 
 static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
@@ -567,6 +901,12 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 	unsigned long flags;
 
 	mutex_lock(&mtk_crtc->hw_lock);
+
+	if (mtk_crtc->second_pipe) {
+		mtk_crtc_two_pipes_update(mtk_crtc, needs_vblank);
+		mutex_unlock(&mtk_crtc->hw_lock);
+		return;
+	}
 
 	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
 	mtk_crtc->config_updating = true;
@@ -643,11 +983,47 @@ update_config_out:
 	mutex_unlock(&mtk_crtc->hw_lock);
 }
 
+/*
+ * A start of frame after the last writes has loaded them by the third vblank since:
+ * the first can still be the one of a frame that ended before them, and the second the
+ * one of the frame that was running when they were written.
+ */
+#define MTK_CRTC_LATCH_VBLANKS	3
+
+/*
+ * The overlays read the old buffers until they load the layers written for the flip.
+ * The flip is done once each overlay either waits for its next frame, which starts with
+ * the new layers, or has loaded them already. This holds however late the interrupt
+ * comes, as it looks at the hardware and not at the time.
+ */
+static void mtk_crtc_two_pipes_irq(struct mtk_crtc *mtk_crtc)
+{
+	struct mtk_ddp_comp *second = mtk_crtc->ddp_comp[mtk_crtc->second_pipe];
+	struct drm_crtc *crtc = &mtk_crtc->base;
+
+	drm_crtc_handle_vblank(crtc);
+
+	spin_lock(&mtk_crtc->config_lock);
+	if (mtk_crtc->pending_needs_vblank &&
+	    ((mtk_ddp_comp_layers_latched(mtk_crtc->ddp_comp[0]) &&
+	      mtk_ddp_comp_layers_latched(second)) ||
+	     ++mtk_crtc->latch_vblanks >= MTK_CRTC_LATCH_VBLANKS)) {
+		mtk_crtc_finish_page_flip(mtk_crtc);
+		mtk_crtc->pending_needs_vblank = false;
+	}
+	spin_unlock(&mtk_crtc->config_lock);
+}
+
 static void mtk_crtc_ddp_irq(void *data)
 {
 	struct drm_crtc *crtc = data;
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_drm_private *priv = crtc->dev->dev_private;
+
+	if (mtk_crtc->second_pipe) {
+		mtk_crtc_two_pipes_irq(mtk_crtc);
+		return;
+	}
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	struct drm_device *dev = mtk_crtc->base.dev;
@@ -778,23 +1154,23 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 				   struct drm_atomic_commit *state)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
-	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
 	struct drm_device *dev = mtk_crtc->base.dev;
 	int ret;
 
 	drm_dbg_driver(dev, "%s %d\n", __func__, crtc->base.id);
 
-	ret = mtk_ddp_comp_power_on(comp);
-	if (ret < 0) {
-		DRM_DEV_ERROR(comp->dev, "Failed to enable power domain: %d\n", ret);
-		return;
+	if (!mtk_crtc->boot_power) {
+		ret = mtk_crtc_power_on(mtk_crtc);
+		if (ret < 0)
+			return;
 	}
 
 	mtk_crtc_update_output(crtc, state);
 
 	ret = mtk_crtc_ddp_hw_init(mtk_crtc);
 	if (ret) {
-		mtk_ddp_comp_power_off(comp);
+		if (!mtk_crtc->boot_power)
+			mtk_crtc_power_off(mtk_crtc, mtk_crtc_num_power_comps(mtk_crtc));
 		return;
 	}
 
@@ -802,11 +1178,32 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 	mtk_crtc->enabled = true;
 }
 
+static void mtk_crtc_forget_pending(struct mtk_crtc *mtk_crtc)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+	for (i = 0; i < mtk_crtc->layer_nr; i++) {
+		struct mtk_plane_state *plane_state;
+
+		plane_state = to_mtk_plane_state(mtk_crtc->planes[i].state);
+		plane_state->pending.config = false;
+		plane_state->pending.async_config = false;
+	}
+	mtk_crtc->pending_planes = false;
+	mtk_crtc->pending_async_planes = false;
+
+	/* A flip that lost its vblanks would go out with the next commit otherwise */
+	mtk_crtc_finish_page_flip(mtk_crtc);
+	mtk_crtc->pending_needs_vblank = false;
+	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
+}
+
 static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 				    struct drm_atomic_commit *state)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
-	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
 	struct drm_device *dev = mtk_crtc->base.dev;
 	int i;
 
@@ -833,12 +1230,22 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 				   mtk_crtc->cmdq_vblank_cnt == 0,
 				   msecs_to_jiffies(500));
 #endif
-	/* Wait for planes to be disabled */
-	drm_crtc_wait_one_vblank(crtc);
+	/*
+	 * Wait for planes to be disabled. With two pipes the DSI has stopped the
+	 * video already, for the last commands of the panel: no more vblanks, and
+	 * a flip that still waits for one would only go out with the next commit.
+	 */
+	if (!mtk_crtc->second_pipe)
+		drm_crtc_wait_one_vblank(crtc);
 
 	drm_crtc_vblank_off(crtc);
+
+	if (mtk_crtc->second_pipe)
+		mtk_crtc_forget_pending(mtk_crtc);
+
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
-	mtk_ddp_comp_power_off(comp);
+	if (!mtk_crtc->boot_power)
+		mtk_crtc_power_off(mtk_crtc, mtk_crtc_num_power_comps(mtk_crtc));
 
 	mtk_crtc->enabled = false;
 }
@@ -974,6 +1381,8 @@ static int mtk_crtc_init_comp_planes(struct drm_device *drm_dev,
 				&mtk_crtc->planes[mtk_crtc->layer_nr],
 				BIT(pipe),
 				mtk_crtc_plane_type(mtk_crtc->layer_nr, num_planes),
+				/* A flip would swap the two parts of the screen */
+				mtk_crtc->second_pipe ? DRM_MODE_ROTATE_0 :
 				mtk_ddp_comp_supported_rotations(comp),
 				mtk_ddp_comp_get_blend_modes(comp),
 				mtk_ddp_comp_get_formats(comp),
@@ -1065,6 +1474,28 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		return ret;
 	}
 
+	if (path == priv->data->main_path && priv->data->num_controllers) {
+		mtk_crtc->controllers = priv->data->main_controllers;
+		mtk_crtc->second_pipe = priv->data->second_pipe;
+		mtk_crtc->controller_mutex[0] = mtk_crtc->mutex;
+
+		for (i = 0; i < priv->data->num_controllers; i++) {
+			mtk_crtc->controller_mmsys[i] = priv->controller_mmsys_dev[i];
+
+			if (i)
+				mtk_crtc->controller_mutex[i] =
+					mtk_mutex_get(priv->controller_mutex_dev[i]);
+			if (IS_ERR(mtk_crtc->controller_mutex[i])) {
+				ret = PTR_ERR(mtk_crtc->controller_mutex[i]);
+				dev_err(dev, "Failed to get mutex %d: %d\n", i, ret);
+				while (--i >= 0)
+					mtk_mutex_put(mtk_crtc->controller_mutex[i]);
+				return ret;
+			}
+		}
+		mtk_crtc->num_controllers = priv->data->num_controllers;
+	}
+
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		unsigned int comp_id = path[i];
 		struct mtk_ddp_comp *comp;
@@ -1087,6 +1518,10 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		mtk_ddp_comp_register_vblank_cb(comp, mtk_crtc_ddp_irq,
 						&mtk_crtc->base);
 	}
+
+	if (mtk_crtc->second_pipe)
+		mtk_dsi_set_second_link(mtk_crtc->ddp_comp[mtk_crtc->second_pipe - 1]->dev,
+					mtk_crtc->ddp_comp[mtk_crtc->ddp_comp_nr - 1]->dev);
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
 		num_comp_planes += mtk_crtc_num_comp_planes(mtk_crtc, i);
@@ -1112,6 +1547,14 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 	ret = mtk_crtc_init(drm_dev, mtk_crtc, crtc_i);
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * The bootloader's display keeps running on these domains, and a framebuffer
+	 * driver that goes away would take them away from under its DMA. Nothing stops
+	 * it before the first commit. The hold stays after that, see boot_power.
+	 */
+	if (mtk_crtc->num_controllers && !mtk_crtc_power_on(mtk_crtc))
+		mtk_crtc->boot_power = true;
 
 	if (gamma_lut_size)
 		drm_mode_crtc_set_gamma_size(&mtk_crtc->base, gamma_lut_size);

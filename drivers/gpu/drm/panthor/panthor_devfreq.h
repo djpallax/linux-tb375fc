@@ -4,6 +4,8 @@
 #ifndef __PANTHOR_DEVFREQ_H__
 #define __PANTHOR_DEVFREQ_H__
 
+#include <linux/types.h>
+
 struct devfreq;
 struct thermal_cooling_device;
 
@@ -19,5 +21,8 @@ void panthor_devfreq_record_busy(struct panthor_device *ptdev);
 void panthor_devfreq_record_idle(struct panthor_device *ptdev);
 
 unsigned long panthor_devfreq_get_freq(struct panthor_device *ptdev);
+
+u32 panthor_devfreq_profile_mask(struct panthor_device *ptdev);
+void panthor_devfreq_record_job(struct panthor_device *ptdev, u64 start, u64 end);
 
 #endif /* __PANTHOR_DEVFREQ_H__ */
