@@ -347,37 +347,50 @@ int __init fdt_scan_reserved_mem(void)
 		return -EINVAL;
 	}
 
-	fdt_for_each_subnode(child, fdt, node) {
-		const char *uname;
-		int err;
+	/*
+	 * Mark the no-map regions first. Memory can't be marked no-map once it
+	 * is reserved, and a bootloader can add its own node for a region in
+	 * front of the node in the tree, without no-map.
+	 */
+	for (int pass = 0; pass < 2; pass++) {
+		fdt_for_each_subnode(child, fdt, node) {
+			const char *uname;
+			bool nomap;
+			int err;
 
-		if (!of_fdt_device_is_available(fdt, child))
-			continue;
+			if (!of_fdt_device_is_available(fdt, child))
+				continue;
 
-		uname = fdt_get_name(fdt, child, NULL);
+			nomap = of_get_flat_dt_prop(child, "no-map", NULL);
+			if (nomap != (pass == 0))
+				continue;
 
-		err = __reserved_mem_reserve_reg(child, uname);
-		if (!err)
-			count++;
+			uname = fdt_get_name(fdt, child, NULL);
 
-		/*
-		 * Save the nodes for the dynamically-placed regions
-		 * into an array which will be used for allocation right
-		 * after all the statically-placed regions are reserved
-		 * or marked as no-map. This is done to avoid dynamically
-		 * allocating from one of the statically-placed regions.
-		 */
-		if (err != -ENOENT || !of_get_flat_dt_prop(child, "size", NULL))
-			continue;
+			err = __reserved_mem_reserve_reg(child, uname);
+			if (!err)
+				count++;
 
-		if (dynamic_nodes_cnt == MAX_RESERVED_REGIONS) {
-			pr_err("too many defined dynamic regions, skip '%s'\n",
-			       uname);
-			continue;
+			/*
+			 * Save the nodes for the dynamically-placed regions
+			 * into an array which will be used for allocation right
+			 * after all the statically-placed regions are reserved
+			 * or marked as no-map. This is done to avoid dynamically
+			 * allocating from one of the statically-placed regions.
+			 */
+			if (err != -ENOENT ||
+			    !of_get_flat_dt_prop(child, "size", NULL))
+				continue;
+
+			if (dynamic_nodes_cnt == MAX_RESERVED_REGIONS) {
+				pr_err("too many defined dynamic regions, skip '%s'\n",
+				       uname);
+				continue;
+			}
+
+			dynamic_nodes[dynamic_nodes_cnt] = child;
+			dynamic_nodes_cnt++;
 		}
-
-		dynamic_nodes[dynamic_nodes_cnt] = child;
-		dynamic_nodes_cnt++;
 	}
 	for (int i = 0; i < dynamic_nodes_cnt; i++) {
 		const char *uname;

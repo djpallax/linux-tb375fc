@@ -424,7 +424,8 @@ static int mt7921_load_clc(struct mt792x_dev *dev, const char *fw_name)
 
 	dev->phy.clc_chan_conf = 0xff;
 	dev->regd_user = false;
-	if (!mt7921_regd_clc_supported(dev))
+	/* The tables are in the firmware file, and a variant may have none */
+	if (!mt7921_regd_clc_supported(dev) || dev->hif_ops->load_firmware)
 		return 0;
 
 	if (mt76_is_mmio(&dev->mt76)) {
@@ -634,7 +635,10 @@ static int mt7921_mcu_get_nic_capability(struct mt792x_phy *mphy)
 							     skb);
 			break;
 		case MT_NIC_CAP_CHIP_CAP:
-			memcpy(&mphy->chip_cap, (void *)skb->data, sizeof(u64));
+			/* A SoC variant's firmware has other flags here */
+			if (!mphy->dev->hif_ops->load_firmware)
+				memcpy(&mphy->chip_cap, (void *)skb->data,
+				       sizeof(u64));
 			break;
 		default:
 			break;
@@ -664,7 +668,10 @@ int mt7921_run_firmware(struct mt792x_dev *dev)
 {
 	int err;
 
-	err = mt792x_load_firmware(dev);
+	if (dev->hif_ops->load_firmware)
+		err = dev->hif_ops->load_firmware(dev);
+	else
+		err = mt792x_load_firmware(dev);
 	if (err)
 		return err;
 
@@ -788,6 +795,7 @@ int mt7921_mcu_set_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif)
 	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_MU_EDCA_PARMS),
 				 &req_mu, sizeof(req_mu), false);
 }
+EXPORT_SYMBOL_GPL(mt7921_mcu_set_tx);
 
 int mt7921_mcu_set_roc(struct mt792x_phy *phy, struct mt792x_vif *vif,
 		       struct ieee80211_channel *chan, int duration,
@@ -835,6 +843,10 @@ int mt7921_mcu_set_roc(struct mt792x_phy *phy, struct mt792x_vif *vif,
 		},
 	};
 
+	if (dev->hif_ops->set_roc)
+		return dev->hif_ops->set_roc(phy, vif, chan, duration, type,
+					     token_id);
+
 	if (chan->hw_value < center_ch)
 		req.roc.sco = 1; /* SCA */
 	else if (chan->hw_value > center_ch)
@@ -881,6 +893,9 @@ int mt7921_mcu_abort_roc(struct mt792x_phy *phy, struct mt792x_vif *vif,
 			.dbdcband = 0xff, /* auto*/
 		},
 	};
+
+	if (dev->hif_ops->abort_roc)
+		return dev->hif_ops->abort_roc(phy, vif, token_id);
 
 	return mt76_mcu_send_msg(&dev->mt76, MCU_UNI_CMD(ROC),
 				 &req, sizeof(req), false);
@@ -955,6 +970,9 @@ int mt7921_mcu_set_eeprom(struct mt792x_dev *dev)
 		.buffer_mode = EE_MODE_EFUSE,
 		.format = EE_FORMAT_WHOLE,
 	};
+
+	if (dev->hif_ops->set_eeprom)
+		return dev->hif_ops->set_eeprom(dev);
 
 	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(EFUSE_BUFFER_MODE),
 				 &req, sizeof(req), true);
@@ -1071,6 +1089,7 @@ mt7921_mcu_set_bss_pm(struct mt792x_dev *dev, struct ieee80211_vif *vif,
 	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_BSS_CONNECTED),
 				 &req, sizeof(req), false);
 }
+EXPORT_SYMBOL_GPL(mt7921_mcu_set_bss_pm);
 
 int mt7921_mcu_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 			  struct ieee80211_vif *vif, bool enable,
@@ -1088,6 +1107,9 @@ int mt7921_mcu_sta_update(struct mt792x_dev *dev, struct ieee80211_sta *sta,
 		.rcpi = to_rcpi(rssi),
 	};
 	struct mt792x_sta *msta;
+
+	if (dev->hif_ops->sta_update)
+		return dev->hif_ops->sta_update(dev, sta, vif, enable, state);
 
 	msta = sta ? (struct mt792x_sta *)sta->drv_priv : NULL;
 	info.wcid = msta ? &msta->deflink.wcid : &mvif->sta.deflink.wcid;

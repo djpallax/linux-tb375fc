@@ -20,6 +20,7 @@ struct drm_crtc;
 struct drm_device;
 struct mtk_plane_state;
 struct drm_crtc_state;
+struct drm_dsc_config;
 
 enum mtk_ddp_comp_type {
 	MTK_DISP_AAL,
@@ -56,6 +57,7 @@ struct mtk_ddp_comp_funcs {
 	void (*config)(struct device *dev, unsigned int w,
 		       unsigned int h, unsigned int vrefresh,
 		       unsigned int bpc, struct cmdq_pkt *cmdq_pkt);
+	void (*dsc_setup)(struct device *dev, struct drm_dsc_config *dsc);
 	void (*start)(struct device *dev);
 	void (*stop)(struct device *dev);
 	void (*register_vblank_cb)(struct device *dev,
@@ -64,6 +66,7 @@ struct mtk_ddp_comp_funcs {
 	void (*unregister_vblank_cb)(struct device *dev);
 	void (*enable_vblank)(struct device *dev);
 	void (*disable_vblank)(struct device *dev);
+	bool (*layers_latched)(struct device *dev);
 	unsigned int (*supported_rotations)(struct device *dev);
 	unsigned int (*layer_nr)(struct device *dev);
 	int (*layer_check)(struct device *dev,
@@ -147,6 +150,13 @@ static inline void mtk_ddp_comp_config(struct mtk_ddp_comp *comp,
 {
 	if (comp->funcs && comp->funcs->config)
 		comp->funcs->config(comp->dev, w, h, vrefresh, bpc, cmdq_pkt);
+}
+
+static inline void mtk_ddp_comp_dsc_setup(struct mtk_ddp_comp *comp,
+					  struct drm_dsc_config *dsc)
+{
+	if (comp->funcs && comp->funcs->dsc_setup)
+		comp->funcs->dsc_setup(comp->dev, dsc);
 }
 
 static inline void mtk_ddp_comp_start(struct mtk_ddp_comp *comp)
@@ -293,6 +303,15 @@ size_t mtk_ddp_comp_get_num_formats(struct mtk_ddp_comp *comp)
 		return comp->funcs->get_num_formats(comp->dev);
 
 	return 0;
+}
+
+/* Whether the component is done with what its layers had before the last writes */
+static inline bool mtk_ddp_comp_layers_latched(struct mtk_ddp_comp *comp)
+{
+	if (comp->funcs && comp->funcs->layers_latched)
+		return comp->funcs->layers_latched(comp->dev);
+
+	return false;
 }
 
 static inline bool mtk_ddp_comp_is_afbc_supported(struct mtk_ddp_comp *comp)

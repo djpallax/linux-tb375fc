@@ -19,6 +19,7 @@
 #define MTK_SCPD_INFRA_PWR_CTL		BIT(12)
 #define MTK_SCPD_SIMPLE_PWRSEQ		BIT(13)
 #define MTK_SCPD_MODEM_SECURE_PWRSEQ	BIT(14)
+#define MTK_SCPD_ISO_DELAY		BIT(15)
 #define MTK_SCPD_CAPS(_scpd, _x)	((_scpd)->data ?		\
 					 (_scpd)->data->caps & (_x) :	\
 					 (_scpd)->hwv_data->caps & (_x))
@@ -144,11 +145,14 @@ enum scpsys_rtff_type {
  * enum scpsys_mtcmos_type - Type of power domain controller
  * @SCPSYS_MTCMOS_TYPE_DIRECT_CTL: Power domains are controlled with direct access
  * @SCPSYS_MTCMOS_TYPE_HW_VOTER:   Hardware-assisted voted power domain control
+ * @SCPSYS_MTCMOS_TYPE_MIXED:      Both in one controller: the domain ids index
+ *                                 both tables, and each domain is in one of them
  * @SCPSYS_MTCMOS_TYPE_MAX:        Number of supported power domain types
  */
 enum scpsys_mtcmos_type {
 	SCPSYS_MTCMOS_TYPE_DIRECT_CTL = 0,
 	SCPSYS_MTCMOS_TYPE_HW_VOTER,
+	SCPSYS_MTCMOS_TYPE_MIXED,
 	SCPSYS_MTCMOS_TYPE_MAX
 };
 
@@ -216,6 +220,7 @@ struct scpsys_soc_data {
 	enum scpsys_bus_prot_block *bus_prot_blocks;
 	int num_bus_prot_blocks;
 	enum scpsys_mtcmos_type type;
+	bool staged_pwr_on;
 };
 
 #endif /* __SOC_MEDIATEK_MTK_PM_DOMAINS_H */

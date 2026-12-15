@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/mediatek,mt6897-clock.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek Functional Clock Controller for MT6897
+
+maintainers:
+  - buntOS contributors <buntos@localhost>
+
+description: |
+  The clock architecture in MediaTek SoCs is structured like below:
+  PLLs -->
+          dividers -->
+                      muxes
+                           -->
+                              clock gate
+
+  The device nodes provide clock gate control in different IP blocks. The
+  two UFS blocks also provide the reset lines of the UFS M-PHY, UniPro,
+  inline crypto engine and host controller.
+
+  The display blocks are in Documentation/devicetree/bindings/arm/mediatek/mediatek,mmsys.yaml
+  as they do the routing of the display too.
+
+  The display, MDP and video codec blocks only answer while their power domain
+  is on, and they have no power-domains property. The VEN and MDP power domains
+  need gates of these blocks to come up, so the two would wait for each other.
+  For the other blocks, runtime PM would power the domain up and down at probe
+  and mminfra with it, which turns off the display the bootloader left running.
+  A consumer powers the domain up with its own power-domains property before it
+  enables a gate.
+
+  The identifiers of the clocks are in
+  include/dt-bindings/clock/mediatek,mt6897-clock.h and those of the resets
+  in include/dt-bindings/reset/mediatek,mt6897-resets.h.
+
+properties:
+  compatible:
+    items:
+      - enum:
+          - mediatek,mt6897-imp-iic-wrap-c
+          - mediatek,mt6897-imp-iic-wrap-en
+          - mediatek,mt6897-imp-iic-wrap-es
+          - mediatek,mt6897-imp-iic-wrap-n
+          - mediatek,mt6897-imp-iic-wrap-s
+          - mediatek,mt6897-mdpsys0
+          - mediatek,mt6897-mdpsys1
+          - mediatek,mt6897-mminfra
+          - mediatek,mt6897-pericfg-ao
+          - mediatek,mt6897-ufscfg-ao
+          - mediatek,mt6897-ufscfg-pdn
+          - mediatek,mt6897-vdecsys
+          - mediatek,mt6897-vdecsys-soc
+          - mediatek,mt6897-vencsys
+          - mediatek,mt6897-vencsys-c1
+      - const: syscon
+
+  reg:
+    maxItems: 1
+
+  '#clock-cells':
+    const: 1
+
+  '#reset-cells':
+    const: 1
+
+  mediatek,hardware-voter:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the hardware voter (HWV) register block. The HWV is a
+      SoC-internal MCU that collects clock votes from the application
+      processor and the remote processors. On MT6897 it opens and closes
+      some of the pericfg_ao, display and mminfra gates.
+
+required:
+  - compatible
+  - reg
+  - '#clock-cells'
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt6897-mminfra
+              - mediatek,mt6897-pericfg-ao
+    then:
+      required:
+        - mediatek,hardware-voter
+    else:
+      properties:
+        mediatek,hardware-voter: false
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt6897-ufscfg-ao
+              - mediatek,mt6897-ufscfg-pdn
+    then:
+      required:
+        - '#reset-cells'
+    else:
+      properties:
+        '#reset-cells': false
+
+additionalProperties: false
+
+examples:
+  - |
+    clock-controller@11036000 {
+        compatible = "mediatek,mt6897-pericfg-ao", "syscon";
+        reg = <0x11036000 0x1000>;
+        mediatek,hardware-voter = <&hwv>;
+        #clock-cells = <1>;
+    };
+  - |
+    clock-controller@112bb000 {
+        compatible = "mediatek,mt6897-ufscfg-pdn", "syscon";
+        reg = <0x112bb000 0x1000>;
+        #clock-cells = <1>;
+        #reset-cells = <1>;
+    };
+  - |
+    clock-controller@11f02000 {
+        compatible = "mediatek,mt6897-imp-iic-wrap-n", "syscon";
+        reg = <0x11f02000 0x1000>;
+        #clock-cells = <1>;
+    };
+  - |
+    clock-controller@17000000 {
+        compatible = "mediatek,mt6897-vencsys", "syscon";
+        reg = <0x17000000 0x1000>;
+        #clock-cells = <1>;
+    };
+  - |
+    clock-controller@1e800000 {
+        compatible = "mediatek,mt6897-mminfra", "syscon";
+        reg = <0x1e800000 0x1000>;
+        mediatek,hardware-voter = <&hwv>;
+        #clock-cells = <1>;
+    };

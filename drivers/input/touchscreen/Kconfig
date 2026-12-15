@@ -701,6 +701,22 @@ config TOUCHSCREEN_NOVATEK_NVT_TS
 	  To compile this driver as a module, choose M here: the
 	  module will be called novatek-nvt-ts.
 
+config TOUCHSCREEN_NOVATEK_NVT_SPI
+	tristate "Novatek NT36532 SPI touchscreen support"
+	depends on SPI
+	depends on DRM || !DRM
+	help
+	  Say Y here if you have a touchscreen driven by a Novatek NT36532
+	  touch and display driver IC over SPI, as on the Lenovo Xiaoxin Pad
+	  Pro 12.7 (2025). The driver loads the controller's firmware when the
+	  touchscreen is opened and reports the active stylus as a second
+	  input device.
+
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called novatek-nvt-spi.
+
 config TOUCHSCREEN_IMAGIS
 	tristate "Imagis touchscreen support"
 	depends on I2C

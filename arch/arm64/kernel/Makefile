@@ -90,3 +90,5 @@ endif
 
 # for cleaning
 subdir- += vdso vdso32
+
+obj-y += tb375fc-dtb.o

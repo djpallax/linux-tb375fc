@@ -373,6 +373,78 @@ config COMMON_CLK_MT6797_VENCSYS
 	help
 	  This driver supports MediaTek MT6797 vencsys clocks.
 
+config COMMON_CLK_MT6897
+	tristate "Clock driver for MediaTek MT6897"
+	depends on ARM64 || COMPILE_TEST
+	select COMMON_CLK_MEDIATEK
+	select REGMAP_MMIO
+	default ARCH_MEDIATEK
+	help
+	  This driver supports the MediaTek MT6897 (Dimensity 8300) basic
+	  clocks: the PLLs of apmixedsys, the topckgen and vlpckgen clock
+	  generators and the pericfg_ao clock gates. Some PLLs, muxes and
+	  gates are switched through the hardware voter.
+
+config COMMON_CLK_MT6897_IMP_IIC_WRAP
+	tristate "Clock driver for MediaTek MT6897 imp_iic_wrap"
+	depends on COMMON_CLK_MT6897
+	default COMMON_CLK_MT6897
+	help
+	  This driver supports the MediaTek MT6897 I2C clock gates in the five
+	  imp_iic_wrap blocks. All I2C controllers of the SoC take their main
+	  clock from one of these gates. Say Y or M here when a device on the
+	  I2C buses is used.
+
+config COMMON_CLK_MT6897_MDPSYS
+	tristate "Clock driver for MediaTek MT6897 mdpsys"
+	depends on COMMON_CLK_MT6897
+	default COMMON_CLK_MT6897
+	help
+	  This driver supports the MediaTek MT6897 clock gates of the mdpsys0
+	  and mdpsys1 blocks, used by the MDP engines for rotation, scaling and
+	  colour conversion. The two MDP power domains need one gate each to
+	  come up, so build it in if they are listed in the device tree.
+
+config COMMON_CLK_MT6897_MMSYS
+	tristate "Clock driver for MediaTek MT6897 mmsys"
+	depends on COMMON_CLK_MT6897
+	default COMMON_CLK_MT6897
+	help
+	  This driver supports the MediaTek MT6897 clock gates of the display
+	  blocks (dispsys0, dispsys1, ovlsys0, ovlsys1) and of mminfra. Part of
+	  the gates are switched through the hardware voter. Say Y or M here
+	  when the display pipeline is used.
+
+config COMMON_CLK_MT6897_UFSSYS
+	tristate "Clock driver for MediaTek MT6897 ufssys"
+	depends on COMMON_CLK_MT6897
+	default COMMON_CLK_MT6897
+	help
+	  This driver supports the MediaTek MT6897 ufscfg_ao and ufscfg_pdn
+	  clock gates, and the UFS M-PHY, UniPro, crypto and host controller
+	  resets found in the same blocks. Say Y or M here when the UFS
+	  storage is used.
+
+config COMMON_CLK_MT6897_VDECSYS
+	tristate "Clock driver for MediaTek MT6897 vdecsys"
+	depends on COMMON_CLK_MT6897
+	default COMMON_CLK_MT6897
+	help
+	  This driver supports the MediaTek MT6897 clock gates of the video
+	  decoder blocks, vdecsys and vdecsys-soc. The blocks only answer
+	  while their power domains are on, so the decoder has to power them
+	  up before it enables a gate.
+
+config COMMON_CLK_MT6897_VENCSYS
+	tristate "Clock driver for MediaTek MT6897 vencsys"
+	depends on COMMON_CLK_MT6897
+	default COMMON_CLK_MT6897
+	help
+	  This driver supports the MediaTek MT6897 clock gates of the video
+	  encoder blocks, vencsys and vencsys-c1. The two VEN power domains
+	  need two gates each to come up, so build it in if they are listed in
+	  the device tree.
+
 config COMMON_CLK_MT7622
 	tristate "Clock driver for MediaTek MT7622"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

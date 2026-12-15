@@ -7,12 +7,14 @@
 #define _UFS_MEDIATEK_H
 
 #include <linux/bitops.h>
+#include <linux/reset.h>
 
 /*
  * MCQ define and struct
  */
 #define UFSHCD_MAX_Q_NR 8
 #define MTK_MCQ_INVALID_IRQ	0xFFFF
+#define MTK_UFS_NUM_RESETS 3
 
 /* REG_UFS_MMIO_OPT_CTRL_0 160h */
 #define EHS_EN                  BIT(0)
@@ -141,6 +143,14 @@ enum ufs_mtk_host_caps {
 	UFS_MTK_CAP_MCQ_BROKEN_RTC             = 1 << 10,
 };
 
+/**
+ * struct ufs_mtk_soc_data - per-SoC data
+ * @caps: the host capabilities that the SoC always has
+ */
+struct ufs_mtk_soc_data {
+	enum ufs_mtk_host_caps caps;
+};
+
 struct ufs_mtk_crypt_cfg {
 	struct regulator *reg_vcore;
 	struct clk *clk_crypt_perf;
@@ -175,10 +185,7 @@ struct ufs_mtk_mcq_intr_info {
 struct ufs_mtk_host {
 	struct phy *mphy;
 	struct regulator *reg_va09;
-	struct reset_control *hci_reset;
-	struct reset_control *unipro_reset;
-	struct reset_control *crypto_reset;
-	struct reset_control *mphy_reset;
+	struct reset_control_bulk_data resets[MTK_UFS_NUM_RESETS];
 	struct ufs_hba *hba;
 	struct ufs_mtk_crypt_cfg *crypt;
 	struct ufs_mtk_clk mclk;
