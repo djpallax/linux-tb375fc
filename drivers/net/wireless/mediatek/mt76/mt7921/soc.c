@@ -142,6 +142,7 @@
 
 /* Frames waiting and none back for this long, and how far apart to restart */
 #define MT_SOC_TX_STALL_TIME		(10 * HZ)
+#define MT_SOC_TX_STALL_POLL		(8 * HZ)
 #define MT_SOC_TX_STALL_GAP		(60 * HZ)
 
 static const struct mt76_connac_reg_map mt7921_soc_map[] = {
@@ -1265,6 +1266,7 @@ static void mt7921_soc_tx_watch(struct mt792x_dev *dev)
 {
 	struct mt76_queue *be = dev->mphy.q_tx[MT_TXQ_BE];
 	struct mt76_queue *psd = dev->mphy.q_tx[MT_TXQ_PSD];
+	struct mt76_queue *tx_free = &dev->mt76.q_rx[MT_RXQ_MCU_WA];
 	struct mt7921_soc *soc = mt7921_soc_of(dev);
 	u16 tokens = READ_ONCE(dev->mt76.token_count);
 	unsigned long now = jiffies;
@@ -1279,6 +1281,22 @@ static void mt7921_soc_tx_watch(struct mt792x_dev *dev)
 	since = READ_ONCE(dev->last_tx_free);
 	if (time_before(since, soc->tx_watch_start))
 		since = soc->tx_watch_start;
+	if (time_before(now, since + MT_SOC_TX_STALL_POLL))
+		return;
+
+	/* Drain completions even if the wake interrupt was lost. */
+	if (soc->tx_stall_poll_since != since) {
+		soc->tx_stall_poll_since = since;
+		dev_warn(dev->mt76.dev,
+			 "TX completion poll: tokens=%u be=%u/%u psd=%u/%u txfree=%u/%u\n",
+			 tokens, Q_READ(be, cpu_idx), Q_READ(be, dma_idx),
+			 Q_READ(psd, cpu_idx), Q_READ(psd, dma_idx),
+			 READ_ONCE(tx_free->tail), Q_READ(tx_free, dma_idx));
+		napi_schedule(&dev->mt76.napi[MT_RXQ_MCU_WA]);
+		napi_schedule(&dev->mt76.tx_napi);
+		return;
+	}
+
 	if (time_before(now, since + MT_SOC_TX_STALL_TIME))
 		return;
 

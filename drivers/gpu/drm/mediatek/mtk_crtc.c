@@ -587,7 +587,8 @@ static bool mtk_crtc_vfp_modes_match(const struct drm_display_mode *old,
 	int from = drm_mode_vrefresh(old);
 	int to = drm_mode_vrefresh(new);
 
-	if (!((from == 30 && to == 120) || (from == 120 && to == 30)))
+	if ((from != 30 && from != 60 && from != 120) ||
+	    (to != 30 && to != 60 && to != 120))
 		return false;
 
 	drm_mode_copy(&compare, old);

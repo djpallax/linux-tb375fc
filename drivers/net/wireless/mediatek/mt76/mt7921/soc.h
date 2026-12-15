@@ -43,6 +43,7 @@ struct mt7921_soc {
 	struct work_struct ba_work;
 	/* When no frames were waiting, and the last restart for a stall */
 	unsigned long tx_watch_start;
+	unsigned long tx_stall_poll_since;
 	unsigned long tx_stall_restart;
 	/* Restarts of the WF part in a row, and when the last one was */
 	unsigned long last_restart;
