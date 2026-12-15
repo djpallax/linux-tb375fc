@@ -699,7 +699,7 @@ void mt7921_soc_dmashdl_init(struct mt792x_dev *dev)
 	/* Groups 0, 1, 2 and 15, and an ACK from HIF every 4 */
 	mt76_wr(dev, MT_DMASHDL_OPTIONAL, 0x00048007);
 
-	mt76_set(dev, MT_WFDMA0_GLO_CFG_EXT0, MT_WFDMA0_CSR_TX_DMASHDL_ENABLE);
+	mt76_set(dev, MT_WFDMA0_GLO_CFG_EXT0, MT_WFDMA0_GLO_CFG_EXT0_CSR_TX_DMASHDL_EN);
 }
 
 #define PREFETCH(base, depth)	((base) << 16 | (depth))
