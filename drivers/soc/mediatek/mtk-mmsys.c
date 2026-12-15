@@ -14,6 +14,7 @@
 #include <linux/soc/mediatek/mtk-mmsys.h>
 
 #include "mtk-mmsys.h"
+#include "mt6897-mmsys.h"
 #include "mt8167-mmsys.h"
 #include "mt8173-mmsys.h"
 #include "mt8183-mmsys.h"
@@ -51,6 +52,34 @@ static const struct mtk_mmsys_driver_data mt6795_mmsys_driver_data = {
 
 static const struct mtk_mmsys_driver_data mt6797_mmsys_driver_data = {
 	.clk_driver = "clk-mt6797-mm",
+};
+
+static const struct mtk_mmsys_driver_data mt6897_dispsys0_driver_data = {
+	.clk_driver = "clk-mt6897-dispsys0",
+	.routes = mt6897_dispsys0_routing_table,
+	.num_routes = ARRAY_SIZE(mt6897_dispsys0_routing_table),
+};
+
+/* The display driver sits on dispsys0, and uses the other three for routing */
+static const struct mtk_mmsys_driver_data mt6897_dispsys1_driver_data = {
+	.clk_driver = "clk-mt6897-dispsys1",
+	.routes = mt6897_dispsys1_routing_table,
+	.num_routes = ARRAY_SIZE(mt6897_dispsys1_routing_table),
+	.no_drm = true,
+};
+
+static const struct mtk_mmsys_driver_data mt6897_ovlsys0_driver_data = {
+	.clk_driver = "clk-mt6897-ovlsys0",
+	.routes = mt6897_ovlsys0_routing_table,
+	.num_routes = ARRAY_SIZE(mt6897_ovlsys0_routing_table),
+	.no_drm = true,
+};
+
+static const struct mtk_mmsys_driver_data mt6897_ovlsys1_driver_data = {
+	.clk_driver = "clk-mt6897-ovlsys1",
+	.routes = mt6897_ovlsys1_routing_table,
+	.num_routes = ARRAY_SIZE(mt6897_ovlsys1_routing_table),
+	.no_drm = true,
 };
 
 static const struct mtk_mmsys_driver_data mt8167_mmsys_driver_data = {
@@ -434,7 +463,7 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 		return PTR_ERR(clks);
 	mmsys->clks_pdev = clks;
 
-	if (mmsys->data->is_vppsys)
+	if (mmsys->data->is_vppsys || mmsys->data->no_drm)
 		goto out_probe_done;
 
 	drm = platform_device_register_data(&pdev->dev, "mediatek-drm",
@@ -463,6 +492,10 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
 	{ .compatible = "mediatek,mt6779-mmsys", .data = &mt6779_mmsys_driver_data },
 	{ .compatible = "mediatek,mt6795-mmsys", .data = &mt6795_mmsys_driver_data },
 	{ .compatible = "mediatek,mt6797-mmsys", .data = &mt6797_mmsys_driver_data },
+	{ .compatible = "mediatek,mt6897-dispsys0", .data = &mt6897_dispsys0_driver_data },
+	{ .compatible = "mediatek,mt6897-dispsys1", .data = &mt6897_dispsys1_driver_data },
+	{ .compatible = "mediatek,mt6897-ovlsys0", .data = &mt6897_ovlsys0_driver_data },
+	{ .compatible = "mediatek,mt6897-ovlsys1", .data = &mt6897_ovlsys1_driver_data },
 	{ .compatible = "mediatek,mt8167-mmsys", .data = &mt8167_mmsys_driver_data },
 	{ .compatible = "mediatek,mt8173-mmsys", .data = &mt8173_mmsys_driver_data },
 	{ .compatible = "mediatek,mt8183-mmsys", .data = &mt8183_mmsys_driver_data },

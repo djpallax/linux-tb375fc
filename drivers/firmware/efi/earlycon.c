@@ -8,6 +8,7 @@
 #include <linux/font.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/of_fdt.h>
 #include <linux/serial_core.h>
 #include <linux/sysfb.h>
 #include <linux/string.h>
@@ -22,6 +23,8 @@ static u32 efi_x, efi_y;
 static u64 fb_base;
 static bool fb_wb;
 static void *efi_fb;
+static const struct screen_info *early_screen = &sysfb_primary_display.screen;
+static bool wrap_screen;
 
 /*
  * EFI earlycon needs to use early_memremap() to map the framebuffer.
@@ -32,7 +35,7 @@ static void *efi_fb;
  */
 static int __init efi_earlycon_remap_fb(void)
 {
-	const struct screen_info *si = &sysfb_primary_display.screen;
+	const struct screen_info *si = early_screen;
 
 	/* bail if there is no bootconsole or it was unregistered already */
 	if (!earlycon_console || !console_is_registered(earlycon_console))
@@ -147,7 +150,7 @@ static void efi_earlycon_write_char(u32 *dst, unsigned char c, unsigned int h,
 static void
 efi_earlycon_write(struct console *con, const char *str, unsigned int num)
 {
-	const struct screen_info *si = &sysfb_primary_display.screen;
+	const struct screen_info *si = early_screen;
 	u32 cur_efi_x = efi_x;
 	unsigned int len;
 	const char *s;
@@ -201,6 +204,8 @@ efi_earlycon_write(struct console *con, const char *str, unsigned int num)
 			efi_y += font->height;
 		}
 
+		if (wrap_screen && efi_y + font->height > si->lfb_height)
+			efi_y = 0;
 		if (efi_y + font->height > si->lfb_height) {
 			u32 i;
 
@@ -224,10 +229,10 @@ void __init efi_earlycon_reprobe(void)
 		setup_earlycon("efifb");
 }
 
-static int __init efi_earlycon_setup(struct earlycon_device *device,
+static int __init framebuffer_earlycon_setup(struct earlycon_device *device,
 				     const char *opt)
 {
-	const struct screen_info *si = &sysfb_primary_display.screen;
+	const struct screen_info *si = early_screen;
 	u16 xres, yres;
 	u32 i;
 
@@ -265,11 +270,43 @@ static int __init efi_earlycon_setup(struct earlycon_device *device,
 	cur_line_y = 0;
 
 	efi_y -= font->height;
-	for (i = 0; i < (yres - efi_y) / font->height; i++)
-		efi_earlycon_scroll_up(si);
+	if (wrap_screen)
+		efi_y = 0;
+	else
+		for (i = 0; i < (yres - efi_y) / font->height; i++)
+			efi_earlycon_scroll_up(si);
 
 	device->con->write = efi_earlycon_write;
 	earlycon_console = device->con;
 	return 0;
 }
-EARLYCON_DECLARE(efifb, efi_earlycon_setup);
+EARLYCON_DECLARE(efifb, framebuffer_earlycon_setup);
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_OF_EARLY_FLATTREE)
+/*
+ * LK leaves a live scanout in the TB375FC's framebuffer reservation. This
+ * boot console runs before the clock, SPMI and UFS platform drivers. Keep the
+ * generic sysfb state untouched so simpledrm can take over normally.
+ */
+static const struct screen_info tb375fc_screen = {
+	.orig_video_isVGA = VIDEO_TYPE_EFI,
+	.lfb_base = 0xfc16f000,
+	.lfb_width = 2944,
+	.lfb_height = 1840,
+	.lfb_linelength = 2944 * 4,
+	.lfb_depth = 32,
+	.lfb_size = 2944 * 1840 * 4,
+};
+
+static int __init tb375fc_earlycon_setup(struct earlycon_device *device,
+					 const char *opt)
+{
+	if (!initial_boot_params ||
+	    !of_flat_dt_is_compatible(of_get_flat_dt_root(), "lenovo,tb375fc"))
+		return -ENODEV;
+	early_screen = &tb375fc_screen;
+	wrap_screen = true;
+	return framebuffer_earlycon_setup(device, NULL);
+}
+EARLYCON_DECLARE(tb375fb, tb375fc_earlycon_setup);
+#endif

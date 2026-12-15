@@ -634,6 +634,13 @@ static void __mtk_clk_simple_remove(struct platform_device *pdev,
 	struct clk_hw_onecell_data *clk_data = platform_get_drvdata(pdev);
 	const struct mtk_clk_desc *mcd = device_get_match_data(&pdev->dev);
 
+	if (!mcd) {
+		/* Clock driver wasn't registered from devicetree */
+		const struct platform_device_id *id = platform_get_device_id(pdev);
+
+		mcd = (const struct mtk_clk_desc *)id->driver_data;
+	}
+
 	of_clk_del_provider(node);
 	if (mcd->clks)
 		mtk_clk_unregister_gates(mcd->clks, mcd->num_clks, clk_data);

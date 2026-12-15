@@ -11,6 +11,15 @@ maintainers:
 
 allOf:
   - $ref: serial.yaml#
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: mediatek,mt6897-uart
+    then:
+      properties:
+        mediatek,syscon-pad-mode: false
 
 description: |
   The MediaTek UART is based on the basic 8250 UART and compatible
@@ -35,6 +44,7 @@ properties:
               - mediatek,mt6795-uart
               - mediatek,mt6797-uart
               - mediatek,mt6893-uart
+              - mediatek,mt6897-uart
               - mediatek,mt7622-uart
               - mediatek,mt7623-uart
               - mediatek,mt7629-uart
@@ -90,6 +100,17 @@ properties:
     items:
       - const: uart
       - const: wakeup
+
+  mediatek,syscon-pad-mode:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description:
+      On SoCs with a UART hub, one UART reaches either its pads or the hub,
+      as selected by a register in the pericfg_ao block. Given on that UART
+      to use it on its pads.
+    items:
+      - items:
+          - description: The pericfg_ao syscon
+          - description: The offset of the register
 
   pinctrl-0: true
   pinctrl-1: true

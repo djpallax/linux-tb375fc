@@ -19,6 +19,15 @@ properties:
   reg:
     maxItems: 1
 
+  mitsumi,charged-soc-percent:
+    description:
+      What the gauge reads when a charge ends. Set it when the charger stops
+      under the voltage that the gauge calls full, as the state of charge never
+      reaches 100 % then.
+    minimum: 50
+    maximum: 100
+    default: 100
+
 required:
   - compatible
   - reg

@@ -11,6 +11,20 @@ maintainers:
 
 allOf:
   - $ref: input.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6363-keys
+    then:
+      patternProperties:
+        "^((power|home)|(key-[a-z0-9-]+|[a-z0-9-]+-key))$":
+          properties:
+            interrupts:
+              minItems: 2
+          required:
+            - interrupts
+            - interrupt-names
 
 description: |
   There are two key functions provided by MT6397, MT6323 and other MediaTek
@@ -20,6 +34,10 @@ description: |
 
   For MediaTek MT6323/MT6397 PMIC bindings see
   Documentation/devicetree/bindings/mfd/mediatek,mt6397.yaml
+
+  The MT6363 is an SPMI PMIC, see
+  Documentation/devicetree/bindings/mfd/mediatek,mt6363.yaml. Each of its
+  keys carries its own press and release interrupts.
 
 properties:
   compatible:
@@ -31,6 +49,7 @@ properties:
           - mediatek,mt6357-keys
           - mediatek,mt6358-keys
           - mediatek,mt6359-keys
+          - mediatek,mt6363-keys
           - mediatek,mt6397-keys
       - items:
           - enum:
@@ -38,6 +57,12 @@ properties:
           - const: mediatek,mt6359-keys
 
   power-off-time-sec: true
+
+  mediatek,power-key-hold-sec:
+    description:
+      Holding the power key this long powers off through the kernel. The key
+      then reports one press and release when let go, not when pressed.
+    minimum: 3
 
   mediatek,long-press-mode:
     description: |

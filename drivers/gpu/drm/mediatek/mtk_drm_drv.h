@@ -33,9 +33,23 @@ struct mtk_drm_route {
 	const unsigned int route_ddp;
 };
 
+/* A path that goes through more than one display controller */
+#define MTK_DRM_MAX_CONTROLLERS 4
+
 struct mtk_mmsys_driver_data {
 	const unsigned int *main_path;
 	unsigned int main_len;
+	/*
+	 * The "mmsys" and "mutex" alias of the controller of each component of
+	 * the main path, and how many there are.
+	 */
+	const u8 *main_controllers;
+	unsigned int num_controllers;
+	/*
+	 * The first component of the second pipe of the main path, which takes
+	 * the right half of the screen to a second link of the same panel.
+	 */
+	unsigned int second_pipe;
 	const unsigned int *ext_path;
 	unsigned int ext_len;
 	const unsigned int *third_path;
@@ -60,6 +74,10 @@ struct mtk_drm_private {
 	struct device_node *mutex_node;
 	struct device *mutex_dev;
 	struct device *mmsys_dev;
+	struct device_node *controller_mutex_node[MTK_DRM_MAX_CONTROLLERS];
+	struct device_node *controller_mmsys_node[MTK_DRM_MAX_CONTROLLERS];
+	struct device *controller_mutex_dev[MTK_DRM_MAX_CONTROLLERS];
+	struct device *controller_mmsys_dev[MTK_DRM_MAX_CONTROLLERS];
 	struct device_node *comp_node[DDP_COMPONENT_DRM_ID_MAX];
 	struct mtk_ddp_comp ddp_comp[DDP_COMPONENT_DRM_ID_MAX];
 	struct mtk_mmsys_driver_data *data;
@@ -71,6 +89,7 @@ struct mtk_drm_private {
 extern struct platform_driver mtk_disp_aal_driver;
 extern struct platform_driver mtk_disp_ccorr_driver;
 extern struct platform_driver mtk_disp_color_driver;
+extern struct platform_driver mtk_disp_dsc_driver;
 extern struct platform_driver mtk_disp_gamma_driver;
 extern struct platform_driver mtk_disp_merge_driver;
 extern struct platform_driver mtk_disp_ovl_adaptor_driver;

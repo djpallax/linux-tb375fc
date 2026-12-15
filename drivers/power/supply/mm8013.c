@@ -6,11 +6,13 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 
 #define REG_BATID			0x00 /* This one is very unclear */
  #define BATID_101			0x0101 /* 107kOhm */
  #define BATID_102			0x0102 /* 10kOhm */
+ #define BATID_103			0x0103
 #define REG_TEMPERATURE			0x06
 #define REG_VOLTAGE			0x08
 #define REG_FLAGS			0x0a
@@ -39,9 +41,26 @@
 
 #define DECIKELVIN_TO_DECIDEGC(t)	(t - 2731)
 
+/*
+ * The gauge must not be accessed in quick succession: it can fail the transfer,
+ * or answer with bad data. The vendor driver for the Lenovo TB375FC waits this
+ * long before every access, and tries reads three times with a pause in between.
+ */
+#define MM8013_ACCESS_DELAY_US		4000
+#define MM8013_RETRY_DELAY_US		10000
+#define MM8013_READ_TRIES		3
+
+/*
+ * Under this, a charger that says a charge ended is not believed. UPower has
+ * the same threshold for a battery that does not say what it is doing.
+ */
+#define MM8013_ENDED_MIN_CAPACITY	90
+
 struct mm8013_chip {
 	struct i2c_client *client;
 	struct regmap *regmap;
+	/* What the gauge reads when a charge ends, in percent */
+	u32 charged_soc;
 };
 
 static int mm8013_checkdevice(struct mm8013_chip *chip)
@@ -57,7 +76,9 @@ static int mm8013_checkdevice(struct mm8013_chip *chip)
 	if (ret < 0)
 		return ret;
 
-	if (val == BATID_102)
+	if (val == BATID_103)
+		battery_id = 3;
+	else if (val == BATID_102)
 		battery_id = 2;
 	else if (val == BATID_101)
 		battery_id = 1;
@@ -67,6 +88,53 @@ static int mm8013_checkdevice(struct mm8013_chip *chip)
 	dev_dbg(&chip->client->dev, "battery_id: %d\n", battery_id);
 
 	return 0;
+}
+
+/*
+ * A charger can stop under the voltage that the gauge calls full. Report the
+ * charge against what the charger fills, so that a full charge reads 100 %.
+ */
+static int mm8013_read_capacity(struct mm8013_chip *chip, int *capacity)
+{
+	u32 regval;
+	int ret;
+
+	ret = regmap_read(chip->regmap, REG_STATE_OF_CHARGE, &regval);
+	if (ret < 0)
+		return ret;
+
+	*capacity = min(DIV_ROUND_CLOSEST(regval * 100, chip->charged_soc),
+			100U);
+
+	return 0;
+}
+
+static u32 mm8013_fillable_uah(struct mm8013_chip *chip, u32 mah)
+{
+	return 10 * mah * chip->charged_soc;
+}
+
+/*
+ * A charge that ends under the voltage that the gauge calls full does not set
+ * its full flag, and it goes on saying that it charges. Only the charger knows.
+ * That one can say so too early, on the low current as a source comes up.
+ */
+static bool mm8013_charge_ended(struct mm8013_chip *chip,
+				struct power_supply *psy)
+{
+	union power_supply_propval status;
+	int capacity;
+
+	if (power_supply_get_property_from_supplier(psy,
+						    POWER_SUPPLY_PROP_STATUS,
+						    &status))
+		return false;
+
+	if (status.intval != POWER_SUPPLY_STATUS_FULL)
+		return false;
+
+	return !mm8013_read_capacity(chip, &capacity) &&
+	       capacity >= MM8013_ENDED_MIN_CAPACITY;
 }
 
 static enum power_supply_property mm8013_battery_props[] = {
@@ -92,36 +160,42 @@ static int mm8013_get_property(struct power_supply *psy,
 {
 	struct mm8013_chip *chip = power_supply_get_drvdata(psy);
 	int ret = 0;
-	u32 regval;
+	u32 regval, full;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CAPACITY:
-		ret = regmap_read(chip->regmap, REG_STATE_OF_CHARGE, &regval);
+		ret = mm8013_read_capacity(chip, &val->intval);
 		if (ret < 0)
 			return ret;
 
-		val->intval = regval;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		ret = regmap_read(chip->regmap, REG_FULL_CHARGE_CAPACITY, &regval);
 		if (ret < 0)
 			return ret;
 
-		val->intval = 1000 * regval;
+		val->intval = mm8013_fillable_uah(chip, regval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		ret = regmap_read(chip->regmap, REG_DESIGN_CAPACITY, &regval);
 		if (ret < 0)
 			return ret;
 
-		val->intval = 1000 * regval;
+		val->intval = mm8013_fillable_uah(chip, regval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		ret = regmap_read(chip->regmap, REG_NOMINAL_CHARGE_CAPACITY, &regval);
 		if (ret < 0)
 			return ret;
 
-		val->intval = 1000 * regval;
+		ret = regmap_read(chip->regmap, REG_FULL_CHARGE_CAPACITY,
+				  &full);
+		if (ret < 0)
+			return ret;
+
+		/* It reads more than charge_full near the top, and must not */
+		val->intval = min(1000 * regval,
+				  mm8013_fillable_uah(chip, full));
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		ret = regmap_read(chip->regmap, REG_MAX_LOAD_CURRENT, &regval);
@@ -135,7 +209,7 @@ static int mm8013_get_property(struct power_supply *psy,
 		if (ret < 0)
 			return ret;
 
-		val->intval = -1000 * (s16)regval;
+		val->intval = 1000 * (s16)regval;
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
 		ret = regmap_read(chip->regmap, REG_CYCLE_COUNT, &regval);
@@ -170,6 +244,11 @@ static int mm8013_get_property(struct power_supply *psy,
 		val->intval = ((s16)regval > 0);
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
+		if (mm8013_charge_ended(chip, psy)) {
+			val->intval = POWER_SUPPLY_STATUS_FULL;
+			break;
+		}
+
 		ret = regmap_read(chip->regmap, REG_FLAGS, &regval);
 		if (ret < 0)
 			return ret;
@@ -234,15 +313,46 @@ static const struct power_supply_desc mm8013_desc = {
 	.properties		= mm8013_battery_props,
 	.num_properties		= ARRAY_SIZE(mm8013_battery_props),
 	.get_property		= mm8013_get_property,
+	.external_power_changed	= power_supply_changed,
 };
+
+static int mm8013_reg_read(void *context, unsigned int reg, unsigned int *val)
+{
+	struct i2c_client *client = context;
+	int tries = MM8013_READ_TRIES;
+	int ret;
+
+	for (;;) {
+		fsleep(MM8013_ACCESS_DELAY_US);
+		ret = i2c_smbus_read_word_data(client, reg);
+		if (ret >= 0 || !--tries)
+			break;
+		fsleep(MM8013_RETRY_DELAY_US);
+	}
+
+	if (ret < 0)
+		return ret;
+
+	*val = ret;
+
+	return 0;
+}
+
+static int mm8013_reg_write(void *context, unsigned int reg, unsigned int val)
+{
+	struct i2c_client *client = context;
+
+	fsleep(MM8013_ACCESS_DELAY_US);
+
+	return i2c_smbus_write_word_data(client, reg, val);
+}
 
 static const struct regmap_config mm8013_regmap_config = {
 	.reg_bits = 8,
 	.val_bits = 16,
 	.max_register = 0x68,
-	.use_single_read = true,
-	.use_single_write = true,
-	.val_format_endian = REGMAP_ENDIAN_LITTLE,
+	.reg_read = mm8013_reg_read,
+	.reg_write = mm8013_reg_write,
 };
 
 static int mm8013_probe(struct i2c_client *client)
@@ -263,7 +373,15 @@ static int mm8013_probe(struct i2c_client *client)
 
 	chip->client = client;
 
-	chip->regmap = devm_regmap_init_i2c(client, &mm8013_regmap_config);
+	chip->charged_soc = 100;
+	device_property_read_u32(dev, "mitsumi,charged-soc-percent",
+				 &chip->charged_soc);
+	if (chip->charged_soc < 50 || chip->charged_soc > 100)
+		return dev_err_probe(dev, -EINVAL,
+				     "Bad mitsumi,charged-soc-percent: %u\n",
+				     chip->charged_soc);
+
+	chip->regmap = devm_regmap_init(dev, NULL, client, &mm8013_regmap_config);
 	if (IS_ERR(chip->regmap)) {
 		ret = PTR_ERR(chip->regmap);
 		return dev_err_probe(dev, ret, "Couldn't initialize regmap\n");

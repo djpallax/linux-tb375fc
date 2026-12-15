@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6897-consys-carveouts.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6897 connectivity memory for the bootloader
+
+maintainers:
+  - Matthias Brugger <matthias.bgg@gmail.com>
+  - AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>
+
+description:
+  The bootloader of the MT6897 carves out memory for the GNSS and the SCP side of
+  the connectivity subsystem as well, and loads no radio firmware at all unless
+  it finds these two nodes with their sizes, by their paths. Nothing binds to
+  them. Leaving them out keeps the bootloader from doing any of this.
+
+select:
+  properties:
+    $nodename:
+      enum:
+        - connscp
+        - gps
+  required:
+    - $nodename
+
+properties:
+  $nodename:
+    enum:
+      - connscp
+      - gps
+
+  emi-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: The size of the GNSS region
+
+  emi-alignment:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: The alignment of the GNSS region
+
+  emi-max-addr:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: The end of the memory the GNSS region may be in
+
+  scp-shm-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: The size of the memory shared with the SCP
+
+  scp-remap-offset:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: The offset of that memory, in the bootloader's log only
+
+  scp-remap-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: The size of the remapped part, in the bootloader's log only
+
+additionalProperties: false
+
+examples:
+  - |
+    connscp {
+        scp-shm-size = <0x20000>;
+        scp-remap-offset = <0x2100000>;
+        scp-remap-size = <0x20000>;
+    };
+  - |
+    gps {
+        emi-size = <0x100000>;
+        emi-alignment = <0x100000>;
+        emi-max-addr = <0xc0000000>;
+    };

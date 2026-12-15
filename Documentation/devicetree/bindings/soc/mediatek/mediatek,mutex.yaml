@@ -30,6 +30,8 @@ properties:
       - mediatek,mt2701-disp-mutex
       - mediatek,mt2712-disp-mutex
       - mediatek,mt6795-disp-mutex
+      - mediatek,mt6897-disp-mutex
+      - mediatek,mt6897-ovlsys-mutex
       - mediatek,mt8167-disp-mutex
       - mediatek,mt8173-disp-mutex
       - mediatek,mt8183-disp-mutex
@@ -54,8 +56,12 @@ properties:
       Documentation/devicetree/bindings/power/power-domain.yaml for details.
 
   clocks:
-    items:
-      - description: MUTEX Clock
+    minItems: 1
+    maxItems: 17
+    description:
+      MUTEX Clock. On MT6897 the bootloader leaves the clocks of the blocks of the
+      display controller on, and the block has to keep them on for its registers
+      to answer, so they all go here.
 
   mediatek,gce-events:
     description:
@@ -85,6 +91,8 @@ allOf:
               - mediatek,mt2701-disp-mutex
               - mediatek,mt2712-disp-mutex
               - mediatek,mt6795-disp-mutex
+              - mediatek,mt6897-disp-mutex
+              - mediatek,mt6897-ovlsys-mutex
               - mediatek,mt8173-disp-mutex
               - mediatek,mt8186-disp-mutex
               - mediatek,mt8186-mdp3-mutex
@@ -93,6 +101,21 @@ allOf:
     then:
       required:
         - clocks
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt6897-disp-mutex
+              - mediatek,mt6897-ovlsys-mutex
+    then:
+      properties:
+        clocks:
+          minItems: 13
+    else:
+      properties:
+        clocks:
+          maxItems: 1
 
 required:
   - compatible

@@ -1235,6 +1235,8 @@ patternProperties:
     deprecated: true
   "^nutsboard,.*":
     description: NutsBoard
+  "^nuvolta,.*":
+    description: Nuvolta Technologies
   "^nuvoton,.*":
     description: Nuvoton Technology Corporation
   "^nvd,.*":
@@ -1813,6 +1815,8 @@ patternProperties:
     description: Beijing Ultrapower Software Co., Ltd.
   "^uni-t,.*":
     description: Uni-Trend Technology (China) Co., Ltd.
+  "^unisemi,.*":
+    description: Unisemi
   "^uniwest,.*":
     description: United Western Technologies Corp (UniWest)
   "^upisemi,.*":

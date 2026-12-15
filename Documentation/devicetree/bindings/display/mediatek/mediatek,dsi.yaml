@@ -24,6 +24,7 @@ properties:
     oneOf:
       - enum:
           - mediatek,mt2701-dsi
+          - mediatek,mt6897-dsi
           - mediatek,mt7623-dsi
           - mediatek,mt8167-dsi
           - mediatek,mt8173-dsi
@@ -70,6 +71,13 @@ properties:
   phy-names:
     items:
       - const: dphy
+
+  mediatek,dual-dsi-slave:
+    type: boolean
+    description:
+      This DSI is the second link of a panel on two links. It starts and stops
+      along with the first one, and the panel only sends its commands through
+      the first one.
 
   port:
     $ref: /schemas/graph.yaml#/properties/port
