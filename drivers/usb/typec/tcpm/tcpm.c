@@ -16,6 +16,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
@@ -4198,11 +4199,25 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 		}
 
 		/*
-		 * If both ends believe to be DFP/host, we have a data role
-		 * mismatch.
+		 * Both partners must advertise different data roles.
 		 */
 		if (!!(le16_to_cpu(msg->header) & PD_HEADER_DATA_ROLE) ==
 		    (port->data_role == TYPEC_HOST) && rx_sop_type == TCPC_TX_SOP) {
+			/*
+			 * An externally powered hub can retain the old data role
+			 * across a TB375FC reboot. Reset its PD contract once
+			 * before falling back to Type-C error recovery.
+			 */
+			if (port->state == SNK_TRANSITION_SINK &&
+			    port->data_role == TYPEC_DEVICE &&
+			    !port->explicit_contract && !port->hard_reset_count &&
+			    !cnt && type == PD_CTRL_PS_RDY &&
+			    of_machine_is_compatible("lenovo,tb375fc")) {
+				tcpm_log(port, "Data role mismatch while attaching, resetting hub PD contract");
+				tcpm_set_state(port, HARD_RESET_SEND, 0);
+				goto done;
+			}
+
 			tcpm_log(port,
 				 "Data role mismatch, initiating error recovery");
 			tcpm_set_state(port, ERROR_RECOVERY, 0);
