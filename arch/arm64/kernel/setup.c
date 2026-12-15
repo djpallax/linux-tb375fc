@@ -27,6 +27,7 @@
 #include <linux/proc_fs.h>
 #include <linux/memblock.h>
 #include <linux/of_fdt.h>
+#include <linux/libfdt.h>
 #include <linux/efi.h>
 #include <linux/psci.h>
 #include <linux/sched/task.h>
@@ -169,11 +170,86 @@ static void __init smp_build_mpidr_hash(void)
 
 extern const char __tb375fc_dtb[];
 
+/* Keep the radio disabled unless LK provided the matching firmware and DMA. */
+static void __init tb375fc_radio_handoff(const void *fdt, void *board)
+{
+	int node, len, wifi, conn;
+	const fdt32_t *expected, *actual;
+	bool matches = false;
+
+	conn = fdt_path_offset(board, "/soc/consys@18001000");
+	wifi = fdt_path_offset(board, "/soc/wifi@18000000");
+	expected = fdt_getprop(board, conn, "emi-addr", &len);
+	if (!expected || len != 8 || !(expected[0] || expected[1]))
+		return;
+	if (!fdt)
+		goto disable;
+
+	node = fdt_path_offset(fdt, "/consys@18000000");
+	actual = fdt_getprop(fdt, node, "emi-addr", &len);
+	if (!actual || len != 8 || memcmp(expected, actual, len))
+		goto disable;
+
+	node = fdt_path_offset(board, "/reserved-memory/dma-pool@8d900000");
+	expected = fdt_getprop(board, node, "reg", &len);
+	if (!expected || len != 16)
+		goto disable;
+	node = fdt_path_offset(fdt, "/wifi@18000000");
+	actual = fdt_getprop(fdt, node, "memory-region", &len);
+	if (!actual || len != 4)
+		goto disable;
+	node = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(*actual));
+	actual = fdt_getprop(fdt, node, "reg", &len);
+	matches = actual && len == 16 && !memcmp(expected, actual, len);
+	if (matches) {
+		pr_info("TB375FC LK radio handoff matched DT reservations\n");
+		return;
+	}
+
+disable:
+	pr_warn("TB375FC LK radio handoff missing or changed; disabling radio\n");
+	if (wifi >= 0)
+		fdt_nop_node(board, wifi);
+	if (conn >= 0)
+		fdt_nop_node(board, conn);
+}
+
+/* GPUEB owns GPU clocks and power. Use its measured mailbox only if LK agrees. */
+static void __init tb375fc_gpueb_handoff(const void *fdt, void *board)
+{
+	int gpueb = fdt_path_offset(board, "/soc/gpueb@13c2fd1c");
+	const char *properties[] = { "gpueb_mem_addr", "gpueb_mem_size" };
+	int source, expected_len, actual_len, i;
+	const void *expected, *actual;
+
+	if (!fdt_getprop(board, gpueb, properties[0], NULL))
+		return;
+	source = fdt ? fdt_path_offset(fdt, "/soc/gpueb@13c00000") : -1;
+	for (i = 0; i < ARRAY_SIZE(properties); i++) {
+		expected = fdt_getprop(board, gpueb, properties[i], &expected_len);
+		actual = source >= 0 ? fdt_getprop(fdt, source, properties[i], &actual_len) : NULL;
+		if (!expected || !actual || expected_len != 8 || actual_len != 8 ||
+		    memcmp(expected, actual, 8)) {
+			pr_warn("TB375FC LK GPUEB handoff missing or changed; disabling GPU\n");
+			fdt_nop_node(board, fdt_path_offset(board, "/soc/gpu@13000000"));
+			fdt_nop_node(board, gpueb);
+			return;
+		}
+	}
+	pr_info("TB375FC LK GPUEB handoff matched DT reservation\n");
+}
+
 static void __init setup_machine_fdt(phys_addr_t dt_phys)
 {
 	int size = 0;
 	void *dt_virt = (void *)__tb375fc_dtb;
 	const char *name;
+	const void *fdt = fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL_RO);
+
+	if (fdt && fdt_check_header(fdt))
+		fdt = NULL;
+	tb375fc_radio_handoff(fdt, dt_virt);
+	tb375fc_gpueb_handoff(fdt, dt_virt);
 
 	/* Test kernel: ignore the bootloader's tree and use the built-in one */
 	dt_phys = __pa_symbol(__tb375fc_dtb);
