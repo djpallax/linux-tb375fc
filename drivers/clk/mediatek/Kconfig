@@ -395,6 +395,12 @@ config COMMON_CLK_MT6897_IMP_IIC_WRAP
 	  clock from one of these gates. Say Y or M here when a device on the
 	  I2C buses is used.
 
+config COMMON_CLK_MT6897_CAMSYS
+	tristate "Clock driver for MediaTek MT6897 camera subsystem"
+	depends on COMMON_CLK_MT6897
+	help
+	  Support the main camera clock gates used by the SENINF CSI receiver.
+
 config COMMON_CLK_MT6897_MDPSYS
 	tristate "Clock driver for MediaTek MT6897 mdpsys"
 	depends on COMMON_CLK_MT6897

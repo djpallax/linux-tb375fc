@@ -57,6 +57,11 @@
 /* The VPA mode set bit forces continuous conduction as FCCM does */
 #define MT6368_RG_VPA_FCCM_ADDR			0x1876
 #define MT6368_RG_VPA_FCCM_BIT			1
+/* Regulator-window offsets (absolute PMIC addresses minus 0x30). */
+#define MT6368_RG_LDO_VSIM2_ADDR			0x1b66
+#define MT6368_RG_VSIM2_VOCAL_ADDR		0x1d60
+#define MT6368_RG_VSIM2_VOSEL_ADDR		0x1d61
+
 #define MT6368_RG_LDO_VUSB_ADDR			0x1b91
 #define MT6368_RG_LDO_VAUX18_ADDR		0x1b9f
 #define MT6368_RG_LDO_VRF13_AIF_ADDR		0x1bd7

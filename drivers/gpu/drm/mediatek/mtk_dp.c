@@ -27,9 +27,13 @@
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
+#include <linux/usb/typec_dp.h>
+#include <linux/usb/typec_mux.h>
+#include <linux/workqueue.h>
 #include <sound/hdmi-codec.h>
 #include <video/videomode.h>
 
@@ -38,6 +42,8 @@
 #define MTK_DP_SIP_CONTROL_AARCH32	MTK_SIP_SMC_CMD(0x523)
 #define MTK_DP_SIP_ATF_EDP_VIDEO_UNMUTE	(BIT(0) | BIT(5))
 #define MTK_DP_SIP_ATF_VIDEO_UNMUTE	BIT(5)
+#define MT6897_DP_SIP_VIDEO_UNMUTE	0x21
+#define MT6897_DP_SIP_MAGIC		0xfefd
 
 #define MTK_DP_THREAD_CABLE_STATE_CHG	BIT(0)
 #define MTK_DP_THREAD_HPD_EVENT		BIT(1)
@@ -99,6 +105,20 @@ struct mtk_dp_efuse_fmt {
 };
 
 struct mtk_dp {
+	struct typec_mux_dev *typec_mux;
+	struct work_struct typec_hpd_work;
+	struct mutex typec_lock;
+	bool typec_hpd;
+	bool typec_reverse;
+	bool typec_powered;
+
+	void __iomem *test_intf;
+	struct clk *test_pixel;
+	struct clk *test_old_parent;
+	struct clk_bulk_data test_clks[3];
+	struct device *test_tx_pd;
+	struct device *test_intf_pd;
+
 	bool enabled;
 	bool need_debounce;
 	int irq;
@@ -141,6 +161,8 @@ struct mtk_dp_data {
 	unsigned int smc_cmd;
 	const struct mtk_dp_efuse_fmt *efuse_fmt;
 	bool audio_supported;
+	bool aux_test;
+	bool mt6897_typec;
 	bool audio_pkt_in_hblank_area;
 	u16 audio_m_div2_bit;
 };
@@ -1274,7 +1296,8 @@ static int mtk_dp_phy_configure(struct mtk_dp *mtk_dp,
 	if (ret)
 		return ret;
 
-	mtk_dp_set_calibration_data(mtk_dp);
+	if (!mtk_dp->data->aux_test && !mtk_dp->data->mt6897_typec)
+		mtk_dp_set_calibration_data(mtk_dp);
 	mtk_dp_update_bits(mtk_dp, MTK_DP_TOP_PWR_STATE,
 			   DP_PWR_STATE_BANDGAP_TPLL_LANE, DP_PWR_STATE_MASK);
 
@@ -1324,6 +1347,7 @@ static void mtk_dp_training_set_scramble(struct mtk_dp *mtk_dp, bool enable)
 static void mtk_dp_video_mute(struct mtk_dp *mtk_dp, bool enable)
 {
 	struct arm_smccc_res res;
+	unsigned int cmd = mtk_dp->data->smc_cmd;
 	u32 val = VIDEO_MUTE_SEL_DP_ENC0_P0 |
 		  (enable ? VIDEO_MUTE_SW_DP_ENC0_P0 : 0);
 
@@ -1332,9 +1356,17 @@ static void mtk_dp_video_mute(struct mtk_dp *mtk_dp, bool enable)
 			   VIDEO_MUTE_SEL_DP_ENC0_P0 |
 			   VIDEO_MUTE_SW_DP_ENC0_P0);
 
-	arm_smccc_smc(MTK_DP_SIP_CONTROL_AARCH32,
-		      mtk_dp->data->smc_cmd, enable,
-		      0, 0, 0, 0, 0, &res);
+	if (mtk_dp->data->aux_test || mtk_dp->data->mt6897_typec) {
+		/* Lenovo's MT6897 firmware uses an extended SIP argument format. */
+		arm_smccc_smc(MTK_DP_SIP_CONTROL_AARCH32, cmd, enable,
+			      (cmd << 16) | enable, MT6897_DP_SIP_MAGIC,
+			      0, 0, 0, &res);
+		dev_info(mtk_dp->dev, "MT6897 video mute %u: SIP status %ld/%ld\n",
+			 enable, (long)res.a0, (long)res.a1);
+	} else {
+		arm_smccc_smc(MTK_DP_SIP_CONTROL_AARCH32, cmd, enable,
+			      0, 0, 0, 0, 0, &res);
+	}
 
 	dev_dbg(mtk_dp->dev, "smc cmd: 0x%x, p1: %s, ret: 0x%lx-0x%lx\n",
 		mtk_dp->data->smc_cmd, enable ? "enable" : "disable", res.a0, res.a1);
@@ -2067,6 +2099,9 @@ static int mtk_dp_wait_hpd_asserted(struct drm_dp_aux *mtk_aux, unsigned long wa
 	u32 val;
 	int ret;
 
+	if (mtk_dp->data->mt6897_typec)
+		return READ_ONCE(mtk_dp->train_info.cable_plugged_in) ? 0 : -ENOLINK;
+
 	ret = regmap_read_poll_timeout(mtk_dp->regs, MTK_DP_TRANS_P0_3414,
 				       val, !!(val & HPD_DB_DP_TRANS_P0_MASK),
 				       wait_us / 100, wait_us);
@@ -2287,6 +2322,96 @@ err:
 	return ret;
 }
 
+static void mtk_dp_mt6897_phy_setup(struct mtk_dp *mtk_dp)
+{
+	/* MT6897 vendor PHY setup before forwarding the Type-C HPD level. */
+	mtk_dp_write(mtk_dp, MTK_DP_TOP_PWR_STATE, 1);
+	mtk_dp_write(mtk_dp, 0x103c, 0);
+	mtk_dp_write(mtk_dp, MTK_DP_TOP_PWR_STATE, 3);
+	mtk_dp_update_bits(mtk_dp, 0x003c, FIELD_PREP(GENMASK(28, 24), 4) | BIT(23),
+			   GENMASK(28, 23));
+	mtk_dp_update_bits(mtk_dp, 0x0054, FIELD_PREP(GENMASK(28, 24), 4) | BIT(23),
+			   GENMASK(28, 23));
+	mtk_dp_update_bits(mtk_dp, 0x0008, FIELD_PREP(GENMASK(6, 3), 7), GENMASK(6, 3));
+	mtk_dp_digital_sw_reset(mtk_dp);
+
+}
+
+static void mtk_dp_mt6897_set_hpd(struct mtk_dp *mtk_dp)
+{
+	bool swap = mtk_dp->typec_reverse;
+
+	mtk_dp_update_bits(mtk_dp, MTK_DP_AUX_P0_360C,
+			   swap ? BIT(15) : 0, BIT(15));
+	mtk_dp_update_bits(mtk_dp, 0x3680, swap, BIT(0));
+	mtk_dp_update_bits(mtk_dp, MTK_DP_TRANS_P0_3414,
+			   BIT(0) | (mtk_dp->typec_hpd ? BIT(1) : 0),
+			   BIT(0) | BIT(1));
+	WRITE_ONCE(mtk_dp->train_info.cable_plugged_in, mtk_dp->typec_hpd);
+}
+
+static void mtk_dp_mt6897_hpd_work(struct work_struct *work)
+{
+	struct mtk_dp *mtk_dp = container_of(work, struct mtk_dp, typec_hpd_work);
+	enum drm_connector_status status;
+
+	mutex_lock(&mtk_dp->typec_lock);
+	if (!mtk_dp->typec_powered) {
+		mutex_unlock(&mtk_dp->typec_lock);
+		return;
+	}
+	mtk_dp_mt6897_set_hpd(mtk_dp);
+	status = mtk_dp->typec_hpd ? connector_status_connected :
+				   connector_status_disconnected;
+	mutex_unlock(&mtk_dp->typec_lock);
+
+	drm_bridge_hpd_notify(&mtk_dp->bridge, status);
+}
+
+static int mtk_dp_mt6897_typec_mux_set(struct typec_mux_dev *mux,
+				     struct typec_mux_state *state)
+{
+#if IS_REACHABLE(CONFIG_TYPEC)
+	struct mtk_dp *mtk_dp = typec_mux_get_drvdata(mux);
+	const struct typec_displayport_data *dp = state->data;
+
+	mutex_lock(&mtk_dp->typec_lock);
+	mtk_dp->typec_hpd = false;
+	if (state->alt && state->alt->svid == USB_TYPEC_DP_SID && dp &&
+	    state->mode >= TYPEC_STATE_MODAL) {
+		mtk_dp->typec_hpd = !!(dp->status & DP_STATUS_HPD_STATE);
+		mtk_dp->typec_reverse = typec_altmode_get_orientation(state->alt) ==
+					TYPEC_ORIENTATION_REVERSE;
+	}
+	schedule_work(&mtk_dp->typec_hpd_work);
+	mutex_unlock(&mtk_dp->typec_lock);
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static void mtk_dp_mt6897_start_typec(struct mtk_dp *mtk_dp)
+{
+	mutex_lock(&mtk_dp->typec_lock);
+	mtk_dp_update_bits(mtk_dp, MTK_DP_AUX_P0_360C, 0x1ffe,
+			   AUX_TIMEOUT_THR_AUX_TX_P0_MASK);
+	mtk_dp_hwirq_enable(mtk_dp, false);
+	mtk_dp_mt6897_phy_setup(mtk_dp);
+	mtk_dp->typec_powered = true;
+	mtk_dp_mt6897_set_hpd(mtk_dp);
+	mutex_unlock(&mtk_dp->typec_lock);
+}
+
+static void mtk_dp_mt6897_stop_typec(struct mtk_dp *mtk_dp)
+{
+	mutex_lock(&mtk_dp->typec_lock);
+	mtk_dp->typec_powered = false;
+	WRITE_ONCE(mtk_dp->train_info.cable_plugged_in, false);
+	mutex_unlock(&mtk_dp->typec_lock);
+	cancel_work_sync(&mtk_dp->typec_hpd_work);
+}
+
 static int mtk_dp_poweron(struct mtk_dp *mtk_dp)
 {
 	int ret;
@@ -2299,12 +2424,16 @@ static int mtk_dp_poweron(struct mtk_dp *mtk_dp)
 
 	mtk_dp_init_port(mtk_dp);
 	mtk_dp_power_enable(mtk_dp);
+	if (mtk_dp->data->mt6897_typec)
+		mtk_dp_mt6897_start_typec(mtk_dp);
 
 	return 0;
 }
 
 static void mtk_dp_poweroff(struct mtk_dp *mtk_dp)
 {
+	if (mtk_dp->data->mt6897_typec)
+		mtk_dp_mt6897_stop_typec(mtk_dp);
 	mtk_dp_power_disable(mtk_dp);
 	phy_exit(mtk_dp->phy);
 }
@@ -2345,7 +2474,8 @@ static int mtk_dp_bridge_attach(struct drm_bridge *bridge,
 
 	mtk_dp->drm_dev = bridge->dev;
 
-	if (mtk_dp->bridge.type != DRM_MODE_CONNECTOR_eDP) {
+	if (mtk_dp->bridge.type != DRM_MODE_CONNECTOR_eDP &&
+	    !mtk_dp->data->mt6897_typec) {
 		irq_clear_status_flags(mtk_dp->irq, IRQ_NOAUTOEN);
 		enable_irq(mtk_dp->irq);
 		mtk_dp_hwirq_enable(mtk_dp, true);
@@ -2364,7 +2494,8 @@ static void mtk_dp_bridge_detach(struct drm_bridge *bridge)
 {
 	struct mtk_dp *mtk_dp = mtk_dp_from_bridge(bridge);
 
-	if (mtk_dp->bridge.type != DRM_MODE_CONNECTOR_eDP) {
+	if (mtk_dp->bridge.type != DRM_MODE_CONNECTOR_eDP &&
+	    !mtk_dp->data->mt6897_typec) {
 		mtk_dp_hwirq_enable(mtk_dp, false);
 		disable_irq(mtk_dp->irq);
 	}
@@ -2387,8 +2518,15 @@ static void mtk_dp_bridge_atomic_enable(struct drm_bridge *bridge,
 		return;
 	}
 
-	if (mtk_dp->data->bridge_type == DRM_MODE_CONNECTOR_eDP) {
+	if (mtk_dp->data->bridge_type == DRM_MODE_CONNECTOR_eDP ||
+	    mtk_dp->data->mt6897_typec) {
 		mtk_dp_aux_panel_poweron(mtk_dp, true);
+
+		if (mtk_dp->data->mt6897_typec) {
+			ret = mtk_dp_parse_capabilities(mtk_dp);
+			if (ret)
+				goto power_off_aux;
+		}
 
 		/* Training */
 		ret = mtk_dp_training(mtk_dp);
@@ -2415,7 +2553,8 @@ static void mtk_dp_bridge_atomic_enable(struct drm_bridge *bridge,
 		       sizeof(mtk_dp->info.audio_cur_cfg));
 	}
 
-	if (mtk_dp->data->bridge_type == DRM_MODE_CONNECTOR_eDP)
+	if (mtk_dp->data->bridge_type == DRM_MODE_CONNECTOR_eDP ||
+	    mtk_dp->data->mt6897_typec)
 		mtk_dp->enabled = true;
 
 	mtk_dp_update_plugged_status(mtk_dp);
@@ -2432,7 +2571,8 @@ static void mtk_dp_bridge_atomic_disable(struct drm_bridge *bridge,
 {
 	struct mtk_dp *mtk_dp = mtk_dp_from_bridge(bridge);
 
-	if (mtk_dp->data->bridge_type == DRM_MODE_CONNECTOR_eDP) {
+	if (mtk_dp->data->bridge_type == DRM_MODE_CONNECTOR_eDP ||
+	    mtk_dp->data->mt6897_typec) {
 		mtk_dp->enabled = false;
 		mtk_dp_aux_panel_poweron(mtk_dp, false);
 	}
@@ -2701,7 +2841,8 @@ static int mtk_dp_register_phy(struct mtk_dp *mtk_dp)
 		return dev_err_probe(dev, PTR_ERR(mtk_dp->phy_dev),
 				     "Failed to create device mediatek-dp-phy\n");
 
-	mtk_dp_get_calibration_data(mtk_dp);
+	if (!mtk_dp->data->aux_test && !mtk_dp->data->mt6897_typec)
+		mtk_dp_get_calibration_data(mtk_dp);
 
 	mtk_dp->phy = devm_phy_get(&mtk_dp->phy_dev->dev, "dp");
 	if (IS_ERR(mtk_dp->phy)) {
@@ -2740,6 +2881,283 @@ static int mtk_dp_edp_link_panel(struct drm_dp_aux *mtk_aux)
 	return 0;
 }
 
+/* This port has no DRM pipeline yet. Run a single, explicitly armed AUX test. */
+static unsigned int aux_test_orientation;
+module_param(aux_test_orientation, uint, 0444);
+MODULE_PARM_DESC(aux_test_orientation, "MT6897 AUX test: 0 off, 1 normal, 2 reverse");
+
+static bool aux_test_pattern;
+module_param(aux_test_pattern, bool, 0444);
+MODULE_PARM_DESC(aux_test_pattern, "Show a 1080p DP_INTF pattern after validating EDID");
+
+/* DP_INTF0 diagnostic timing path, independent of a DRM CRTC. */
+#define MT6897_DP_INTF_EN		0x000
+#define MT6897_DP_INTF_RST		0x004
+#define MT6897_DP_INTF_INTEN		0x008
+#define MT6897_DP_INTF_SIZE		0x018
+#define MT6897_DP_INTF_HWIDTH		0x020
+#define MT6897_DP_INTF_HPORCH		0x024
+#define MT6897_DP_INTF_VWIDTH		0x028
+#define MT6897_DP_INTF_VPORCH		0x02c
+#define MT6897_DP_INTF_BUF_CON		0x210
+#define MT6897_DP_INTF_BUF_TIMES		0x220
+#define MT6897_DP_INTF_NP_SEL		0x250
+#define MT6897_DP_INTF_PATTERN		0xf00
+
+static void mtk_dp_mt6897_intf_stop(struct mtk_dp *mtk_dp)
+{
+	writel(0, mtk_dp->test_intf + MT6897_DP_INTF_EN);
+	writel(0, mtk_dp->test_intf + MT6897_DP_INTF_PATTERN);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(mtk_dp->test_clks), mtk_dp->test_clks);
+	clk_set_parent(mtk_dp->test_pixel, mtk_dp->test_old_parent);
+	pm_runtime_put_sync(mtk_dp->test_intf_pd);
+	dev_pm_domain_detach(mtk_dp->test_intf_pd, true);
+}
+
+static int mtk_dp_mt6897_intf_start(struct mtk_dp *mtk_dp,
+				   struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct clk *parent;
+	void __iomem *regs;
+	unsigned long rate;
+	int ret;
+
+	regs = devm_platform_ioremap_resource_byname(pdev, "intf");
+	if (IS_ERR(regs))
+		return PTR_ERR(regs);
+
+	mtk_dp->test_clks[0].id = "pixel";
+	mtk_dp->test_clks[1].id = "engine";
+	mtk_dp->test_clks[2].id = "output";
+	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(mtk_dp->test_clks), mtk_dp->test_clks);
+	if (ret)
+		return ret;
+
+	parent = devm_clk_get(dev, "pixel-parent");
+	if (IS_ERR(parent))
+		return PTR_ERR(parent);
+	rate = clk_get_rate(parent);
+	if (rate < 37124000 || rate > 37126000)
+		return dev_err_probe(dev, -ERANGE, "Unexpected DP_INTF parent rate %lu\n", rate);
+
+	mtk_dp->test_intf_pd = dev_pm_domain_attach_by_name(dev, "intf");
+	if (IS_ERR_OR_NULL(mtk_dp->test_intf_pd))
+		return PTR_ERR(mtk_dp->test_intf_pd) ?: -ENODEV;
+	ret = pm_runtime_resume_and_get(mtk_dp->test_intf_pd);
+	if (ret < 0)
+		goto detach;
+
+	mtk_dp->test_pixel = mtk_dp->test_clks[0].clk;
+	mtk_dp->test_old_parent = clk_get_parent(mtk_dp->test_pixel);
+	ret = clk_set_parent(mtk_dp->test_pixel, parent);
+	if (ret)
+		goto put_pm;
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(mtk_dp->test_clks), mtk_dp->test_clks);
+	if (ret)
+		goto restore_parent;
+
+	writel(0, regs + MT6897_DP_INTF_EN);
+	writel(1, regs + MT6897_DP_INTF_RST);
+	writel(0, regs + MT6897_DP_INTF_RST);
+	writel(0, regs + MT6897_DP_INTF_INTEN);
+	writel((1080 << 16) | 1920, regs + MT6897_DP_INTF_SIZE);
+	writel(44 / 4, regs + MT6897_DP_INTF_HWIDTH);
+	writel(((88 / 4) << 16) | (148 / 4), regs + MT6897_DP_INTF_HPORCH);
+	writel(5, regs + MT6897_DP_INTF_VWIDTH);
+	writel((4 << 16) | 36, regs + MT6897_DP_INTF_VPORCH);
+	writel((1920 / 4) * 1080, regs + MT6897_DP_INTF_BUF_TIMES);
+	writel(BIT(4) | BIT(0), regs + MT6897_DP_INTF_BUF_CON);
+	writel(0, regs + MT6897_DP_INTF_NP_SEL);
+	writel(BIT(6) | BIT(0), regs + MT6897_DP_INTF_PATTERN);
+	writel(1, regs + MT6897_DP_INTF_EN);
+	mtk_dp->test_intf = regs;
+	dev_info(dev, "MT6897 DP_INTF clock %lu Hz, 1080p60 pattern enabled\n",
+		 clk_get_rate(mtk_dp->test_pixel));
+	return 0;
+
+restore_parent:
+	clk_set_parent(mtk_dp->test_pixel, mtk_dp->test_old_parent);
+put_pm:
+	pm_runtime_put_sync(mtk_dp->test_intf_pd);
+detach:
+	dev_pm_domain_detach(mtk_dp->test_intf_pd, true);
+	return ret;
+}
+
+static int mtk_dp_mt6897_pattern(struct mtk_dp *mtk_dp,
+				  struct platform_device *pdev)
+{
+	struct device *dev = mtk_dp->dev;
+	u8 status[DP_LINK_STATUS_SIZE];
+	int ret;
+
+	mtk_dp->max_lanes = 2;
+	mtk_dp->max_linkrate = DP_LINK_BW_5_4;
+	ret = mtk_dp_parse_capabilities(mtk_dp);
+	if (ret)
+		return ret;
+
+	ret = drm_dp_dpcd_writeb(&mtk_dp->aux, DP_SET_POWER, DP_SET_POWER_D0);
+	if (ret < 0)
+		return ret;
+	usleep_range(2000, 3000);
+
+	ret = mtk_dp_training(mtk_dp);
+	if (ret)
+		return ret;
+
+	if (drm_dp_bw_code_to_link_rate(mtk_dp->train_info.link_rate) *
+	    mtk_dp->train_info.lane_count * 8 < 148500 * 24)
+		return -ENOSPC;
+
+	mtk_dp->info.vm = (struct videomode) {
+		.pixelclock = 148500000,
+		.hactive = 1920, .hfront_porch = 88, .hsync_len = 44, .hback_porch = 148,
+		.vactive = 1080, .vfront_porch = 4, .vsync_len = 5, .vback_porch = 36,
+	};
+	ret = mtk_dp_video_config(mtk_dp);
+	if (ret)
+		return ret;
+
+	ret = mtk_dp_mt6897_intf_start(mtk_dp, pdev);
+	if (ret)
+		return ret;
+	mtk_dp_video_enable(mtk_dp, true);
+	dev_info(dev, "MT6897 test pattern enabled: 1920x1080, lanes %u, link rate %#x\n",
+		 mtk_dp->train_info.lane_count, mtk_dp->train_info.link_rate);
+	msleep(300);
+	ret = drm_dp_dpcd_read_link_status(&mtk_dp->aux, status);
+	if (!ret)
+		dev_info(dev, "MT6897 link after video enable: %*ph\n", (int)sizeof(status), status);
+	else
+		dev_info(dev, "MT6897 link status read failed after video enable: %d\n", ret);
+	return 0;
+}
+
+static int mtk_dp_mt6897_aux_test(struct mtk_dp *mtk_dp,
+				  struct platform_device *pdev)
+{
+	static const u8 edid_header[] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
+	struct device *dev = &pdev->dev;
+	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+	u8 edid[128];
+	u8 offset = 0;
+	struct i2c_msg msgs[] = {
+		{ .addr = 0x50, .len = 1, .buf = &offset },
+		{ .addr = 0x50, .flags = I2C_M_RD, .len = sizeof(edid), .buf = edid },
+	};
+	void __iomem *base;
+	unsigned int swap;
+	u8 checksum = 0;
+	int ret;
+	int i;
+
+	if (aux_test_orientation < 1 || aux_test_orientation > 2)
+		return -ENODEV;
+
+	base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+	mtk_dp->regs = devm_regmap_init_mmio(dev, base, &mtk_dp_regmap_config);
+	if (IS_ERR(mtk_dp->regs))
+		return PTR_ERR(mtk_dp->regs);
+
+	mtk_dp->aux.name = "mt6897-dp-aux-test";
+	mtk_dp->aux.dev = dev;
+	mtk_dp->aux.transfer = mtk_dp_aux_transfer;
+	drm_dp_aux_init(&mtk_dp->aux);
+
+	mtk_dp->test_tx_pd = dev_pm_domain_attach_by_name(dev, "tx");
+	if (IS_ERR_OR_NULL(mtk_dp->test_tx_pd))
+		return PTR_ERR(mtk_dp->test_tx_pd) ?: -ENODEV;
+	ret = pm_runtime_resume_and_get(mtk_dp->test_tx_pd);
+	if (ret < 0)
+		goto detach_tx;
+
+	if (aux_test_pattern) {
+		ret = mtk_dp_register_phy(mtk_dp);
+		if (ret)
+			goto put_pm;
+		ret = phy_init(mtk_dp->phy);
+		if (ret)
+			goto unregister_phy;
+	}
+
+	mtk_dp_init_port(mtk_dp);
+	mtk_dp_update_bits(mtk_dp, MTK_DP_AUX_P0_360C,
+			   0x1ffe, AUX_TIMEOUT_THR_AUX_TX_P0_MASK);
+	mtk_dp_power_enable(mtk_dp);
+	mtk_dp_hwirq_enable(mtk_dp, false);
+	swap = aux_test_orientation == 2;
+	mtk_dp_update_bits(mtk_dp, MTK_DP_AUX_P0_360C, swap ? BIT(15) : 0, BIT(15));
+	mtk_dp_update_bits(mtk_dp, 0x3680, swap, BIT(0));
+	mtk_dp_update_bits(mtk_dp, MTK_DP_TOP_PWR_STATE,
+			   DP_PWR_STATE_BANDGAP_TPLL_LANE, DP_PWR_STATE_MASK);
+
+	mtk_dp_mt6897_phy_setup(mtk_dp);
+
+	/* HPD arrived over Type-C. The operator verifies it before arming. */
+	mtk_dp_update_bits(mtk_dp, MTK_DP_TRANS_P0_3414, BIT(0) | BIT(1), BIT(0) | BIT(1));
+	mtk_dp->train_info.cable_plugged_in = true;
+	ret = drm_dp_dpcd_read(&mtk_dp->aux, DP_DPCD_REV, dpcd, sizeof(dpcd));
+	if (ret != sizeof(dpcd)) {
+		dev_err(dev, "MT6897 DPCD read failed: %d (AUX IRQ %#x, PHY %#x)\n",
+			ret, mtk_dp_read(mtk_dp, MTK_DP_AUX_P0_3640),
+			mtk_dp_read(mtk_dp, MTK_DP_AUX_P0_3628));
+		ret = ret < 0 ? ret : -EIO;
+		goto power_off;
+	}
+
+	dev_info(dev, "MT6897 DPCD: %*ph\n", (int)sizeof(dpcd), dpcd);
+	ret = mtk_dp->aux.ddc.algo->master_xfer(&mtk_dp->aux.ddc, msgs, ARRAY_SIZE(msgs));
+	if (ret != ARRAY_SIZE(msgs)) {
+		dev_err(dev, "MT6897 EDID read failed: %d\n", ret);
+		ret = ret < 0 ? ret : -EIO;
+		goto power_off;
+	}
+
+	for (i = 0; i < sizeof(edid); i++)
+		checksum += edid[i];
+	if (checksum || memcmp(edid, edid_header, sizeof(edid_header))) {
+		dev_err(dev, "MT6897 EDID header or checksum invalid\n");
+		ret = -EBADMSG;
+		goto power_off;
+	}
+
+	dev_info(dev, "MT6897 EDID base block passed header and checksum validation\n");
+	print_hex_dump(KERN_INFO, "MT6897 EDID: ", DUMP_PREFIX_OFFSET,
+		       16, 1, edid, sizeof(edid), false);
+	ret = 0;
+	if (aux_test_pattern) {
+		ret = mtk_dp_mt6897_pattern(mtk_dp, pdev);
+		if (!ret)
+			return 0;
+		dev_err(dev, "MT6897 test pattern failed: %d\n", ret);
+	}
+power_off:
+	mtk_dp_update_bits(mtk_dp, MTK_DP_TRANS_P0_3414, 0, BIT(0) | BIT(1));
+	mtk_dp_power_disable(mtk_dp);
+	if (aux_test_pattern)
+		phy_exit(mtk_dp->phy);
+unregister_phy:
+	if (aux_test_pattern)
+		platform_device_unregister(mtk_dp->phy_dev);
+put_pm:
+	pm_runtime_put_sync(mtk_dp->test_tx_pd);
+detach_tx:
+	dev_pm_domain_detach(mtk_dp->test_tx_pd, true);
+	return ret;
+}
+
+static void mtk_dp_mt6897_unregister_mux(void *data)
+{
+	struct mtk_dp *mtk_dp = data;
+
+	typec_mux_unregister(mtk_dp->typec_mux);
+	cancel_work_sync(&mtk_dp->typec_hpd_work);
+}
+
 static int mtk_dp_probe(struct platform_device *pdev)
 {
 	struct mtk_dp *mtk_dp;
@@ -2753,6 +3171,10 @@ static int mtk_dp_probe(struct platform_device *pdev)
 
 	mtk_dp->dev = dev;
 	mtk_dp->data = (struct mtk_dp_data *)of_device_get_match_data(dev);
+	if (mtk_dp->data->aux_test) {
+		platform_set_drvdata(pdev, mtk_dp);
+		return mtk_dp_mt6897_aux_test(mtk_dp, pdev);
+	}
 
 	ret = mtk_dp_dt_parse(mtk_dp, pdev);
 	if (ret)
@@ -2765,7 +3187,8 @@ static int mtk_dp_probe(struct platform_device *pdev)
 	 * don't expect any (un)plug events during runtime, hence we can
 	 * avoid some locking.
 	 */
-	if (mtk_dp->data->bridge_type != DRM_MODE_CONNECTOR_eDP) {
+	if (mtk_dp->data->bridge_type != DRM_MODE_CONNECTOR_eDP &&
+	    !mtk_dp->data->mt6897_typec) {
 		mtk_dp->irq = platform_get_irq(pdev, 0);
 		if (mtk_dp->irq < 0)
 			return dev_err_probe(dev, mtk_dp->irq,
@@ -2810,6 +3233,25 @@ static int mtk_dp_probe(struct platform_device *pdev)
 	mtk_dp->bridge.of_node = dev->of_node;
 	mtk_dp->bridge.type = mtk_dp->data->bridge_type;
 
+	if (mtk_dp->data->mt6897_typec) {
+		struct typec_mux_desc desc = {
+			.fwnode = dev_fwnode(dev),
+			.drvdata = mtk_dp,
+			.set = mtk_dp_mt6897_typec_mux_set,
+		};
+
+		mutex_init(&mtk_dp->typec_lock);
+		INIT_WORK(&mtk_dp->typec_hpd_work, mtk_dp_mt6897_hpd_work);
+		mtk_dp->typec_mux = typec_mux_register(dev, &desc);
+		if (IS_ERR(mtk_dp->typec_mux)) {
+			ret = PTR_ERR(mtk_dp->typec_mux);
+			goto unregister_phy;
+		}
+		ret = devm_add_action_or_reset(dev, mtk_dp_mt6897_unregister_mux, mtk_dp);
+		if (ret)
+			goto unregister_phy;
+	}
+
 	if (mtk_dp->bridge.type == DRM_MODE_CONNECTOR_eDP) {
 		/*
 		 * Set the data lanes to idle in case the bootloader didn't
@@ -2853,22 +3295,39 @@ static int mtk_dp_probe(struct platform_device *pdev)
 				     DRM_BRIDGE_OP_EDID | DRM_BRIDGE_OP_HPD;
 		ret = devm_drm_bridge_add(dev, &mtk_dp->bridge);
 		if (ret)
-			return dev_err_probe(dev, ret, "Failed to add bridge\n");
+			goto unregister_phy;
 	}
 
 	pm_runtime_enable(dev);
 	pm_runtime_get_sync(dev);
 
 	return 0;
+
+unregister_phy:
+	platform_device_unregister(mtk_dp->phy_dev);
+	return dev_err_probe(dev, ret, "Failed to register DisplayPort bridge\n");
 }
 
 static void mtk_dp_remove(struct platform_device *pdev)
 {
 	struct mtk_dp *mtk_dp = platform_get_drvdata(pdev);
 
+	if (mtk_dp->data->aux_test) {
+		if (aux_test_pattern) {
+			mtk_dp_video_mute(mtk_dp, true);
+			mtk_dp_mt6897_intf_stop(mtk_dp);
+			mtk_dp_poweroff(mtk_dp);
+			platform_device_unregister(mtk_dp->phy_dev);
+			pm_runtime_put_sync(mtk_dp->test_tx_pd);
+			dev_pm_domain_detach(mtk_dp->test_tx_pd, true);
+		}
+		return;
+	}
+
 	pm_runtime_put(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
-	if (mtk_dp->data->bridge_type != DRM_MODE_CONNECTOR_eDP)
+	if (mtk_dp->data->bridge_type != DRM_MODE_CONNECTOR_eDP &&
+	    !mtk_dp->data->mt6897_typec)
 		timer_delete_sync(&mtk_dp->debounce_timer);
 	platform_device_unregister(mtk_dp->phy_dev);
 	if (mtk_dp->audio_pdev)
@@ -2880,6 +3339,11 @@ static int mtk_dp_suspend(struct device *dev)
 {
 	struct mtk_dp *mtk_dp = dev_get_drvdata(dev);
 
+	if (mtk_dp->data->aux_test)
+		return 0;
+
+	if (mtk_dp->data->mt6897_typec)
+		mtk_dp_mt6897_stop_typec(mtk_dp);
 	mtk_dp_power_disable(mtk_dp);
 	if (mtk_dp->bridge.type != DRM_MODE_CONNECTOR_eDP)
 		mtk_dp_hwirq_enable(mtk_dp, false);
@@ -2892,11 +3356,16 @@ static int mtk_dp_resume(struct device *dev)
 {
 	struct mtk_dp *mtk_dp = dev_get_drvdata(dev);
 
+	if (mtk_dp->data->aux_test)
+		return 0;
+
 	pm_runtime_get_sync(dev);
 	mtk_dp_init_port(mtk_dp);
-	if (mtk_dp->bridge.type != DRM_MODE_CONNECTOR_eDP)
-		mtk_dp_hwirq_enable(mtk_dp, true);
 	mtk_dp_power_enable(mtk_dp);
+	if (mtk_dp->data->mt6897_typec)
+		mtk_dp_mt6897_start_typec(mtk_dp);
+	else if (mtk_dp->bridge.type != DRM_MODE_CONNECTOR_eDP)
+		mtk_dp_hwirq_enable(mtk_dp, true);
 
 	return 0;
 }
@@ -2929,7 +3398,23 @@ static const struct mtk_dp_data mt8195_dp_data = {
 	.audio_m_div2_bit = MT8195_AUDIO_M_CODE_MULT_DIV_SEL_DP_ENC0_P0_DIV_2,
 };
 
+static const struct mtk_dp_data mt6897_dp_aux_test_data = {
+	.smc_cmd = MT6897_DP_SIP_VIDEO_UNMUTE,
+	.aux_test = true,
+};
+
+static const struct mtk_dp_data mt6897_dp_data = {
+	.bridge_type = DRM_MODE_CONNECTOR_DisplayPort,
+	.smc_cmd = MT6897_DP_SIP_VIDEO_UNMUTE,
+	.mt6897_typec = true,
+};
+
 static const struct of_device_id mtk_dp_of_match[] = {
+	{ .compatible = "mediatek,mt6897-dp-tx", .data = &mt6897_dp_data },
+	{
+		.compatible = "mediatek,mt6897-dp-aux-test",
+		.data = &mt6897_dp_aux_test_data,
+	},
 	{
 		.compatible = "mediatek,mt8188-edp-tx",
 		.data = &mt8195_edp_data,

@@ -56,7 +56,7 @@ mtk_drm_mode_fb_create(struct drm_device *dev,
 
 static const struct drm_mode_config_funcs mtk_drm_mode_config_funcs = {
 	.fb_create = mtk_drm_mode_fb_create,
-	.atomic_check = drm_atomic_helper_check,
+	.atomic_check = mtk_crtc_check_seamless_vfp,
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
@@ -262,6 +262,16 @@ static const u8 mt6897_main_controllers[] = {
 	MT6897_DISPSYS1,
 };
 
+static const unsigned int mt6897_mtk_ddp_ext[] = {
+	DDP_COMPONENT_OVL_2L2,
+	DDP_COMPONENT_DP_INTF0,
+};
+
+static const u8 mt6897_ext_controllers[] = {
+	MT6897_OVLSYS0,
+	MT6897_DISPSYS0,
+};
+
 static const struct mtk_mmsys_driver_data mt2701_mmsys_driver_data = {
 	.main_path = mt2701_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt2701_mtk_ddp_main),
@@ -296,6 +306,9 @@ static const struct mtk_mmsys_driver_data mt6897_mmsys_driver_data = {
 	.main_controllers = mt6897_main_controllers,
 	.num_controllers = MT6897_NUM_CONTROLLERS,
 	.second_pipe = 3,
+	.ext_path = mt6897_mtk_ddp_ext,
+	.ext_len = ARRAY_SIZE(mt6897_mtk_ddp_ext),
+	.ext_controllers = mt6897_ext_controllers,
 	.mmsys_dev_num = 1,
 };
 
@@ -939,6 +952,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt8186-dpi",
 	  .data = (void *)MTK_DPI },
 	{ .compatible = "mediatek,mt8188-dp-intf",
+	  .data = (void *)MTK_DP_INTF },
+	{ .compatible = "mediatek,mt6897-dp-intf",
 	  .data = (void *)MTK_DP_INTF },
 	{ .compatible = "mediatek,mt8192-dpi",
 	  .data = (void *)MTK_DPI },

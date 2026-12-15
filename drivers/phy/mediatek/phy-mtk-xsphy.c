@@ -61,6 +61,7 @@
 #define XSP_USBPHYACR6		((SSUSB_SIFSLV_U2PHY_COM) + 0x018)
 #define P2A6_RG_BC11_SW_EN	BIT(23)
 #define P2A6_RG_OTG_VBUSCMP_EN	BIT(20)
+#define P2A6_RG_U2_DISCTH	GENMASK(7, 4)
 
 #define XSP_U2PHYDTM0		((SSUSB_SIFSLV_U2PHY_COM) + 0x068)
 #define P2D_FORCE_DATAIN	BIT(23)
@@ -115,6 +116,8 @@ struct xsphy_instance {
 	int eye_src;
 	int eye_vrt;
 	int eye_term;
+	u32 discth;
+	bool has_discth;
 };
 
 struct mtk_xsphy {
@@ -269,6 +272,13 @@ static void phy_parse_property(struct mtk_xsphy *xsphy,
 					 &inst->eye_vrt);
 		device_property_read_u32(dev, "mediatek,eye-term",
 					 &inst->eye_term);
+		inst->has_discth = !device_property_read_u32(dev, "mediatek,discth",
+							   &inst->discth);
+		if (inst->has_discth && inst->discth > FIELD_MAX(P2A6_RG_U2_DISCTH)) {
+			dev_warn(dev, "Ignoring invalid USB2 disconnect threshold %u\n",
+				 inst->discth);
+			inst->has_discth = false;
+		}
 		dev_dbg(dev, "intr:%d, src:%d, vrt:%d, term:%d\n",
 			inst->efuse_intr, inst->eye_src,
 			inst->eye_vrt, inst->eye_term);
@@ -314,6 +324,10 @@ static void u2_phy_props_set(struct mtk_xsphy *xsphy,
 	if (inst->eye_term)
 		mtk_phy_update_field(pbase + XSP_USBPHYACR1, P2A1_RG_TERM_SEL,
 				     inst->eye_term);
+
+	if (inst->has_discth)
+		mtk_phy_update_field(pbase + XSP_USBPHYACR6, P2A6_RG_U2_DISCTH,
+				     inst->discth);
 }
 
 static void u3_phy_props_set(struct mtk_xsphy *xsphy,
