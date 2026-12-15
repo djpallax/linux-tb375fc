@@ -160,12 +160,20 @@ static const struct phy_ops mtk_dp_phy_dev_ops = {
 	.owner = THIS_MODULE,
 };
 
+static void mtk_dp_phy_remove_lookup(void *data)
+{
+	struct phy *phy = data;
+
+	phy_remove_lookup(phy, "dp", dev_name(phy->dev.parent));
+}
+
 static int mtk_dp_phy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mtk_dp_phy *dp_phy;
 	struct phy *phy;
 	struct regmap *regs;
+	int ret;
 
 	regs = *(struct regmap **)dev->platform_data;
 	if (!regs)
@@ -183,10 +191,14 @@ static int mtk_dp_phy_probe(struct platform_device *pdev)
 				     "Failed to create DP PHY\n");
 
 	phy_set_drvdata(phy, dp_phy);
-	if (!dev->of_node)
-		phy_create_lookup(phy, "dp", dev_name(dev));
+	if (dev->of_node)
+		return 0;
 
-	return 0;
+	ret = phy_create_lookup(phy, "dp", dev_name(dev));
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, mtk_dp_phy_remove_lookup, phy);
 }
 
 static struct platform_driver mtk_dp_phy_driver = {

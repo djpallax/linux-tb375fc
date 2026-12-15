@@ -95,4 +95,10 @@ config TYPEC_MUX_WCD939X_USBSS
 	  common USB Type-C connector.
 	  If compiled as a module, the module will be named wcd939x-usbss.
 
+config TYPEC_MUX_MT6897_USB_DP
+	tristate "MediaTek MT6897 USB and DisplayPort lane selector"
+	depends on OF && MFD_SYSCON
+	help
+	  Routes USB SuperSpeed and DisplayPort lanes for the MT6897 Type-C port.
+
 endmenu

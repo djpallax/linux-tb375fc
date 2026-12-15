@@ -1493,3 +1493,42 @@
 &wifi {
 	firmware-name = "lenovo/tb375fc/wifi-nvram.bin";
 };
+
+/*
+ * Cámara: controladores I2C del backend de sensores (CAMARA.md).
+ * En Lineage (roms/LineageOS/lineageos-24/current.dts): i2c4 = backend trasero
+ * (0xf4240 = 1 MHz), i2c9 = backend delantero (0x61a80 = 400 kHz), ambos okay
+ * con los sensores dentro de cada bus. Habilitamos SOLO los controladores y
+ * sus dependencias de clock; los sensores (gc13a0/ov13b10 trasero, s5k4h7/
+ * sc820cs delantero), AF, EEPROM, reguladores e alimentaciones quedan
+ * deshabilitados hasta conocer sus requisitos eléctricos.
+ *
+ * Cadena de clocks: topckgen (gate "i2c" + "peri_faxi", hwv) ->
+ * imp_iic_wrap_en/es (gate impen_i2c4/impes_i2c9) -> i2c4/i2c9 (main)
+ * + pericfg_ao (peri_ao_dma_bclk) -> i2c4/i2c9 (dma).
+ */
+&topckgen {
+	status = "okay";
+};
+
+&pericfg_ao {
+	status = "okay";
+};
+
+&imp_iic_wrap_en {
+	status = "okay";
+};
+
+&imp_iic_wrap_es {
+	status = "okay";
+};
+
+&i2c4 {
+	status = "okay";
+	clock-frequency = <0xf4240>;
+};
+
+&i2c9 {
+	status = "okay";
+	clock-frequency = <0x61a80>;
+};
