@@ -62,6 +62,7 @@ enum {
 	MT6368_ID_VRF18_AIF,
 	MT6368_ID_VTP,
 	MT6368_ID_VUSB,
+	MT6368_ID_VSIM2,
 };
 
 /**
@@ -517,6 +518,8 @@ static struct mt6368_regulator_info mt6368_regulators[] = {
 	MT6368_LDO_VT("vrf18-aif", VRF18_AIF, 3, 15),
 	MT6368_LDO_VT("vtp", VTP, 1, 20),
 	MT6368_LDO_VT("vusb", VUSB, 1, 12),
+	/* No VSIM2 overcurrent interrupt is mapped in this port. */
+	MT6368_LDO_VT("vsim2", VSIM2, 1, -1),
 };
 
 static void mt6368_irq_remove(void *data)

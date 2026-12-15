@@ -124,6 +124,7 @@ struct mtk_smi_common_plat {
 	enum mtk_smi_type	type;
 	bool			has_gals;
 	u32			bus_sel; /* Balance some larbs to enter mmu0 or mmu1 */
+	bool			apb_only;
 	bool			skip_bus_sel; /* Leave the selection as it is */
 
 	const struct mtk_smi_reg_pair	*init;
@@ -557,6 +558,7 @@ static const struct of_device_id mtk_smi_larb_of_ids[] = {
 	{.compatible = "mediatek,mt6779-smi-larb", .data = &mtk_smi_larb_mt6779},
 	{.compatible = "mediatek,mt6795-smi-larb", .data = &mtk_smi_larb_mt8173},
 	{.compatible = "mediatek,mt6893-smi-larb", .data = &mtk_smi_larb_mt6893},
+	{.compatible = "mediatek,mt6897-smi-cam-larb", .data = &mtk_smi_larb_mt6897},
 	{.compatible = "mediatek,mt6897-smi-larb", .data = &mtk_smi_larb_mt6897},
 	{.compatible = "mediatek,mt8167-smi-larb", .data = &mtk_smi_larb_mt8167},
 	{.compatible = "mediatek,mt8173-smi-larb", .data = &mtk_smi_larb_mt8173},
@@ -664,7 +666,8 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 		return PTR_ERR(larb->base);
 
 	ret = mtk_smi_dts_clk_init(dev, &larb->smi, mtk_smi_larb_clks,
-				   MTK_SMI_LARB_REQ_CLK_NR, MTK_SMI_LARB_OPT_CLK_NR);
+				   of_device_is_compatible(dev->of_node, "mediatek,mt6897-smi-cam-larb") ?
+				   1 : MTK_SMI_LARB_REQ_CLK_NR, MTK_SMI_LARB_OPT_CLK_NR);
 	if (ret)
 		return ret;
 
@@ -844,6 +847,11 @@ static const struct mtk_smi_common_plat mtk_smi_common_mt8195_vpp = {
 	.init     = mtk_smi_common_mt8195_init,
 };
 
+static const struct mtk_smi_common_plat mtk_smi_sub_common_mt6897 = {
+	.type     = MTK_SMI_GEN2_SUB_COMM,
+	.apb_only = true,
+};
+
 static const struct mtk_smi_common_plat mtk_smi_sub_common_mt8195 = {
 	.type     = MTK_SMI_GEN2_SUB_COMM,
 	.has_gals = true,
@@ -860,6 +868,7 @@ static const struct of_device_id mtk_smi_common_of_ids[] = {
 	{.compatible = "mediatek,mt6779-smi-common", .data = &mtk_smi_common_mt6779},
 	{.compatible = "mediatek,mt6795-smi-common", .data = &mtk_smi_common_mt6795},
 	{.compatible = "mediatek,mt6893-smi-common", .data = &mtk_smi_common_mt6893},
+	{.compatible = "mediatek,mt6897-smi-sub-common", .data = &mtk_smi_sub_common_mt6897},
 	{.compatible = "mediatek,mt6897-smi-common", .data = &mtk_smi_common_mt6897},
 	{.compatible = "mediatek,mt8167-smi-common", .data = &mtk_smi_common_gen2},
 	{.compatible = "mediatek,mt8173-smi-common", .data = &mtk_smi_common_gen2},
@@ -888,7 +897,9 @@ static int mtk_smi_common_probe(struct platform_device *pdev)
 	common->dev = dev;
 	common->plat = of_device_get_match_data(dev);
 
-	if (common->plat->has_gals) {
+	if (common->plat->apb_only) {
+		clk_required = 1;
+	} else if (common->plat->has_gals) {
 		if (common->plat->type == MTK_SMI_GEN2)
 			clk_required = MTK_SMI_COM_GALS_REQ_CLK_NR;
 		else if (common->plat->type == MTK_SMI_GEN2_SUB_COMM)
