@@ -645,18 +645,17 @@ static void mt7921_soc_wf_stop(struct mt792x_dev *dev)
  * The WFDMA pours commands into the buffers of the chip as fast as it reads
  * them unless this keeps count. With those full the firmware has nowhere to put
  * its events, stops reading commands to make room, and all of it stays that way.
- * So it stays on, with the values of the vendor driver: group 15 has the
- * commands, the others the LMAC queues as per this table.
+ * So it stays on, with the values of the vendor driver but for the queues: all
+ * of those are in group 0 here, and group 15 has the commands.
+ *
+ * All data goes through one ring here, and what comes from it is charged to
+ * group 0, but given back to the group of the LMAC queue it left from. The
+ * vendor's table has the voice queues in group 2. With that each frame of those,
+ * the key handshake and anything marked CS6 or CS7 among them, took a page from
+ * group 0 for good, and after 512 the WFDMA stopped reading the ring.
  */
 void mt7921_soc_dmashdl_init(struct mt792x_dev *dev)
 {
-	static const u8 queue_group[] = {
-		0, 0, 0, 2, 1, 1, 1, 2,	/* AC0x, AC1x */
-		0, 0, 0, 2, 1, 1, 1, 2,	/* AC2x, AC3x */
-		0, 0, 0, 1, 1, 1, 1, 1,	/* ALTX, BMC, BCN, reserved */
-		0, 0, 0, 1, 1, 1, 1, 1,	/* NAF, NBCN, FIXFID, reserved */
-	};
-	u32 val = 0;
 	int i;
 
 	mt76_rmw(dev, MT_DMASHDL_PKT_MAX_SIZE,
@@ -683,13 +682,8 @@ void mt7921_soc_dmashdl_init(struct mt792x_dev *dev)
 			FIELD_PREP(MT_DMASHDL_GROUP_QUOTA_MAX, max));
 	}
 
-	for (i = 0; i < ARRAY_SIZE(queue_group); i++) {
-		val |= queue_group[i] << MT_DMASHDL_Q_MAP_SHIFT(i);
-		if (i % 8 == 7) {
-			mt76_wr(dev, MT_DMASHDL_Q_MAP(i / 8), val);
-			val = 0;
-		}
-	}
+	for (i = 0; i < 4; i++)
+		mt76_wr(dev, MT_DMASHDL_Q_MAP(i), 0);
 
 	/* Priority n is group n */
 	mt76_wr(dev, MT_DMASHDL_SCHED_SET(0), 0x76543210);
@@ -1257,10 +1251,11 @@ static const struct mt76_driver_ops mt7921_soc_drv_ops = {
 };
 
 /*
- * The firmware can stop sending and go on receiving and answering commands,
- * with nothing in the log, and only a restart brings it back. Seen twice within
- * minutes of the charge pump of the TB375FC starting, cause unknown. It comes to
- * light only if frames wait and none come back. A scan may hold them for longer.
+ * The chip can stop sending and go on receiving and answering commands, with
+ * nothing in the log, and only a restart brings it back. A group of the DMA
+ * scheduler that ran out of pages did that, see mt7921_soc_dmashdl_init(). It
+ * comes to light only if frames wait and none come back. A scan may hold them
+ * for longer.
  */
 static void mt7921_soc_tx_watch(struct mt792x_dev *dev)
 {
