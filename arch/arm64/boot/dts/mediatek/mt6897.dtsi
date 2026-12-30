@@ -167,7 +167,7 @@
 			reg = <0x700>;
 			enable-method = "psci";
 			performance-domains = <&performance 2>;
-			capacity-dmips-mhz = <1024>;
+			capacity-dmips-mhz = <1080>;
 			#cooling-cells = <2>;
 			cpu-idle-states = <&cpu_off_b &cluster_off_b>;
 		};
