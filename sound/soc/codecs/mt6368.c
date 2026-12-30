@@ -408,6 +408,18 @@ static int mt_mtkaif_tx_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+static int mt_aif_tx_event(struct snd_soc_dapm_widget *w,
+			   struct snd_kcontrol *kcontrol, int event)
+{
+	/*
+	 * Bias and DC correction of the microphones take up to 90 ms to
+	 * settle. Without the wait a recording starts with a loud click.
+	 */
+	msleep(100);
+
+	return 0;
+}
+
 static int mt_adc_clk_gen_event(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kcontrol, int event)
 {
@@ -745,7 +757,8 @@ static const struct snd_soc_dapm_widget mt6368_dapm_widgets[] = {
 	SND_SOC_DAPM_SUPPLY_S("UL_SRC", SUPPLY_SEQ_UL_SRC, MT6368_AFE_UL_SRC_CON1,
 			      UL_SRC_ON_TMP_CTL_SFT, 0, NULL, 0),
 
-	SND_SOC_DAPM_AIF_OUT("AIF1TX", "AIF1 Capture", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT_E("AIF1TX", "AIF1 Capture", 0, SND_SOC_NOPM, 0, 0,
+			       mt_aif_tx_event, SND_SOC_DAPM_POST_PMU),
 	SND_SOC_DAPM_MUX("MISO0_MUX", SND_SOC_NOPM, 0, 0, &miso0_mux_control),
 	SND_SOC_DAPM_MUX("MISO1_MUX", SND_SOC_NOPM, 0, 0, &miso1_mux_control),
 
